@@ -134,5 +134,56 @@ class PackageAssemblyTests(TestCase):
                 self.assertEqual(self.package()["name"], "rpnh-bootstrap")
 
 
+    def make_stable_fixture(self):
+        self.wheel = self.root / "rpnh_harness-0.1.0-py3-none-any.whl"
+        with zipfile.ZipFile(self.wheel, "w") as wheel:
+            wheel.writestr("rpnh_harness-0.1.0.dist-info/METADATA", "Name: rpnh-harness\nVersion: 0.1.0\n")
+            wheel.writestr("rpnh_harness-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nTag: py3-none-any\n")
+            wheel.writestr("cpn/rpnh/bootstrap_entry.py", 'def default_root(): pass\ndef first_run_setup(): pass\nFLAG="--first-run"\n')
+
+    def test_public_stable_synthetic_wheel_contract(self):
+        self.make_stable_fixture()
+        result = self.assemble("--public-stable", version="0.1.0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual((receipt["core_version"], receipt["npm_version"], receipt["published"], receipt["private"]), ("0.1.0", "0.1.0", False, False))
+        package = self.package()
+        self.assertEqual((package["name"], package["version"]), ("rpnh-bootstrap", "0.1.0"))
+        self.assertEqual(package["bin"], {"rpnh-bootstrap": "entry.mjs", "rpnh": "first-run.mjs"})
+        self.assertEqual(package["publishConfig"], {"access": "public", "tag": "latest"})
+        for field in ("private", "scripts"):
+            self.assertNotIn(field, package)
+        self.assertEqual([p.name for p in (self.output / "controller").iterdir()], [self.wheel.name])
+        self.assertEqual((self.output / "controller" / self.wheel.name).read_bytes(), self.wheel.read_bytes())
+        readme = (self.output / "README.md").read_text()
+        self.assertTrue(readme.startswith("# RPNH Linux bootstrap\n"))
+        self.assertIn("npm exec --package=rpnh-bootstrap@0.1.0 -- rpnh", readme)
+
+    def test_public_stable_rejects_metadata_filename_and_mode_mismatch_before_staging(self):
+        self.make_stable_fixture()
+        for extra, version, expected in (((), "0.1.1", "must agree exactly"),
+                                         ((), "0.1.0-rc.9", "must agree exactly"),
+                                         (("--public-preview",), "0.1.0", "not allowed with argument"),
+                                         (("--public-cli",), "0.1.0", "not allowed with argument")):
+            with self.subTest(extra=extra, version=version):
+                result = self.assemble("--public-stable", *extra, version=version)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(expected, result.stderr)
+                self.assertFalse(self.output.exists())
+        fixture = self.wheel
+        self.wheel = self.root / "not-the-release-filename.whl"
+        self.wheel.write_bytes(fixture.read_bytes())
+        result = self.assemble("--public-stable", version="0.1.0")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("stable controller filename must match", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_public_stable_metadata_cannot_be_supplied_by_rc_wheel(self):
+        result = self.assemble("--public-stable", version="0.1.0")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("must agree exactly", result.stderr)
+        self.assertFalse(self.output.exists())
+
+
 if __name__ == "__main__":
     main()

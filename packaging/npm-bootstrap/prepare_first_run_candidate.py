@@ -6,6 +6,8 @@ p=argparse.ArgumentParser();p.add_argument('--convenience-source',type=Path,requ
 public=p.add_mutually_exclusive_group()
 public.add_argument('--public-preview', action='store_true',
                     help='assemble rpnh-bootstrap for the public next tag, without publishing')
+public.add_argument('--public-stable', action='store_true',
+                    help='assemble rpnh-bootstrap X.Y.Z for the public latest tag, without publishing')
 public.add_argument('--public-cli', action='store_true',
                     help='assemble the official rpnh CLI for public latest, without publishing')
 a=p.parse_args()
@@ -23,11 +25,18 @@ with zipfile.ZipFile(a.wheel) as z:
   raise ValueError('wheel lacks reviewed first-run behavior; build candidate before staging')
  if not any(n.endswith('.dist-info/WHEEL') for n in z.namelist()):raise ValueError('WHEEL metadata missing')
 version=m['Version']; source=a.launcher_source.resolve(strict=True)
-expected=re.fullmatch(r'(\d+\.\d+\.\d+)rc([1-9]\d*)',version or '')
-if not expected or a.npm_version!=expected.group(1)+'-rc.'+expected.group(2):
- p.error('wheel and npm version must agree as X.Y.ZrcN and X.Y.Z-rc.N')
-if expected.group(1)=='0.1.0' and int(expected.group(2))<=8:
- p.error('do not reuse a historical version for a first-run candidate')
+if a.public_stable:
+ stable=re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)',version or '')
+ if not stable or a.npm_version!=version:
+  p.error('stable wheel and npm version must agree exactly as X.Y.Z')
+ if a.wheel.name!=f'rpnh_harness-{version}-py3-none-any.whl':
+  p.error('stable controller filename must match the exact release wheel')
+else:
+ expected=re.fullmatch(r'(\d+\.\d+\.\d+)rc([1-9]\d*)',version or '')
+ if not expected or a.npm_version!=expected.group(1)+'-rc.'+expected.group(2):
+  p.error('wheel and npm version must agree as X.Y.ZrcN and X.Y.Z-rc.N')
+ if expected.group(1)=='0.1.0' and int(expected.group(2))<=8:
+  p.error('do not reuse a historical version for a first-run candidate')
 if not all((source/name).is_file() for name in ('launch.mjs','first-run.mjs')):p.error('launcher-source must contain original launch.mjs and candidate first-run.mjs')
 if not (a.convenience_source/'convenience.mjs').is_file() or not a.license.is_file():p.error('convenience source or license missing')
 first=(source/'first-run.mjs').read_text(encoding='utf-8')
@@ -38,9 +47,9 @@ shutil.copyfile(a.convenience_source/'convenience.mjs',a.output/'convenience.mjs
 (a.output/'first-run.mjs').write_text(first.replace('./release-bootstrap.mjs','./entry.mjs'),encoding='utf-8')
 (a.output/'first-run.mjs').chmod(0o755)
 package={'name':'rpnh-bootstrap','version':a.npm_version,'private':True,'description':'RPNH bootstrap transport with exact bundled controller','type':'module','license':'MIT','repository':{'type':'git','url':'git+https://github.com/Deng-0119/RPNH.git','directory':'packaging/npm-bootstrap'},'engines':{'node':'>=20'},'bin':{'rpnh-bootstrap':'entry.mjs','rpnh':'first-run.mjs'},'files':['entry.mjs','first-run.mjs','launch.mjs','convenience.mjs','controller/','README.md','LICENSE']}
-if a.public_preview or a.public_cli:
+if a.public_preview or a.public_stable or a.public_cli:
  package.pop('private')
- package['publishConfig']={'access':'public','tag':'latest' if a.public_cli else 'next'}
+ package['publishConfig']={'access':'public','tag':'latest' if a.public_cli or a.public_stable else 'next'}
 if a.public_cli:
  package['name']='rpnh'
  package['description']='RPNH CLI with its exact bundled installation controller'
@@ -72,10 +81,13 @@ After an actual matching public release and npm publication exist, run `rpnh-boo
 
 The shorter command is explicit: use `npm exec --package=/absolute/path/this-candidate.tgz -- rpnh`. A bare npm exec/npx by the package name selects the legacy bin.\n\nThis candidate is private and is NOT publicly installable yet. Local tarball installation/help tests do not certify full installation. Existing roots are not overwritten, optional extras/frontend recipes retain explicit requirements, unknown emulation is not native qualification. No PATH edits or automatic global application-command registration occur.
 """)
-if a.public_preview:
- (a.output/'README.md').write_text(f"""# RPNH Linux bootstrap (release candidate)
+if a.public_preview or a.public_stable:
+ title='RPNH Linux bootstrap' if a.public_stable else 'RPNH Linux bootstrap (release candidate)'
+ requirements=('For the release’s documented platform and Python scope, with Node.js 20+, uv, and persistent CPython with venv installed, launch from a terminal:'
+               if a.public_stable else 'For Linux x86_64 in the documented candidate scope, with Node.js 20+, uv, and persistent CPython 3.12.13 installed, launch from a terminal:')
+ (a.output/'README.md').write_text(f"""# {title}
 
-For Linux x86_64 in the documented candidate scope, with Node.js 20+, uv, and persistent CPython 3.12.13 installed, launch from a terminal:
+{requirements}
 
 ```sh
 npm exec --package=rpnh-bootstrap@{a.npm_version} -- rpnh
@@ -110,4 +122,4 @@ Later invocations pass application arguments to your managed installation. Appli
 
 See the [RPNH repository](https://github.com/Deng-0119/RPNH) for installation, updates and application examples.
 """,encoding='utf-8')
-print(json.dumps({'output':str(a.output),'core_version':version,'npm_version':a.npm_version,'published':False,'private':not (a.public_preview or a.public_cli)}))
+print(json.dumps({'output':str(a.output),'core_version':version,'npm_version':a.npm_version,'published':False,'private':not (a.public_preview or a.public_stable or a.public_cli)}))

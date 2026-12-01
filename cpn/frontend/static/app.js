@@ -432,7 +432,7 @@ function timeControls() {
     $('observation-time').dateTime = readable ? date.toISOString() : '';
     $('time-slider').setAttribute('aria-valuetext', historySupported && index >= 0 ? tr("已加载第 {0} 个，共 {1} 个检查点；记录位置 {2}", index + 1, size, timeline.items[index].cursor) : tr("此入口未提供历史"));
     $('play').setAttribute('aria-label', playing ? tr("暂停历史回放，不暂停任务") : tr("播放历史，不执行任务"));
-    $('load-earlier').hidden = !nextBefore;
+    $('load-earlier').hidden = $('load-earlier').disabled = !historySupported || nextBefore == null;
     const change = frame?.change;
     $('change-summary').textContent = mode !== 'overview' && frame?.position.mode === 'history' && change?.coverage === 'settlement_delta' ? tr("这一检查点：消费 {0} 个 token，产出 {1} 个 token。动画仅为变化示意。", change.consumed.length, change.deposited.length) : tr("拖动只改变观看位置，不暂停、不重跑真实任务。");
     if (checkpointView || retainedCapture || checkpointBusy) {
