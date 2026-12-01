@@ -17,28 +17,21 @@ metadata:
 
 ## Install from npm (recommended)
 
-For the public RC9 prerelease, use **Node.js 20+ with npm**, `uv` on PATH, and **persistent CPython 3.12.13 with `venv`** available as `python3` on PATH. This installation path covers **WSL2 Linux x86_64 / Basic**.
+For this verified **WSL2 Linux x86_64 / Basic** first install, use **Node.js 20+ with npm**, [uv](https://docs.astral.sh/uv/getting-started/installation/), and **persistent CPython 3.12.13 with `venv`** available as `python3`. In the **same WSL terminal** that will run npm, check that `command -v uv` finds the executable. If uv is already installed but not found, add its installation directory to this shell's `PATH` or open a new shell and check again before starting.
 
 ```bash
-npm exec --package=rpnh-bootstrap -- rpnh
+npm exec --package=rpnh-bootstrap@0.1.0 -- rpnh
 ```
 
 Run in a terminal. Confirm npm's first download if prompted, then type `UPDATE` to install and activate Basic. The original `rpnh init` starts automatically. Enter your provider and exact model configuration, then choose `basic`. Initialization saves configuration without signing in or calling a model. Use the managed `rpnh` launcher path printed after activation for later commands.
 
-In a fresh environment this command selects the newest public version through the npm `latest` tag. For this release both `latest` and `next` point to `0.1.0-rc.9`.
-
-To install the command globally:
-
-```bash
-npm install -g rpnh-bootstrap
-rpnh
-```
+The exact-version command above passed an anonymous first install into a new root, including Basic activation, setup and version readback. npm [dist-tags](https://registry.npmjs.org/-/package/rpnh-bootstrap/dist-tags) list `latest=0.1.0` and `next=0.1.0-rc.9`. The unpinned command was checked for version resolution and status on the already installed generation, not for a second first install. The verified scope excludes upgrades, rollback, macOS, native Windows and optional frontends such as DSH.
 
 ## Goal and prerequisites
 Install an explicitly selected RPNH source tree or wheel without calling a model. Runtime support remains **Linux, including WSL2**; native Windows and macOS are not supported by this candidate. Python is declared as `>=3.11`; this is not a claim that every Python/platform combination was tested. The runtime uses Unix sockets, POSIX process control and Linux-specific process inspection. A basic terminal does not require Codex or Node.
 
 The distribution is `rpnh-harness`, with imports under `cpn` and command `rpnh`.
-The RC9 source declares `0.1.0rc9`. For the published Basic Linux/WSL2 path, see the [RC9 installation and support limits](linux-npm-candidate.md), including the exact npm version and the tested environment. Record whether you installed source, the GitHub wheel or the npm bootstrap.
+The [v0.1.0 GitHub release](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) provides the tagged source, application wheel, eight dependency wheels and the v3 sidecar pair. RC9 remains a historical prerelease; see [RC9 installation and support limits](linux-npm-candidate.md). Record whether you installed source, the GitHub wheel or the npm bootstrap.
 
 The earlier [v0.1.0rc3 release](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc3) included a Python wheel and stock DSH operator tarball; it predates the November 1 source fixes. See [compatibility](compatibility.md) before using that historical adapter.
 

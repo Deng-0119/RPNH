@@ -1,4 +1,4 @@
-> [RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) is a GitHub prerelease. [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9) provides the command below to install and automatically begin setup for WSL2 x86_64 / Basic.
+> [RPNH v0.1.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) is the stable GitHub release. The pinned npm package [`rpnh-bootstrap@0.1.0`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0) passed anonymous first install on WSL2 x86_64 / Basic.
 
 # RPNH Harness
 
@@ -19,24 +19,17 @@ resource versions, execution records and checkpoints.
 
 ## Quick start: install from npm
 
-For the public RC9 prerelease, use **Node.js 20+ with npm**, `uv` on PATH, and **persistent CPython 3.12.13 with `venv`** available as `python3` on PATH. This installation path covers **WSL2 Linux x86_64 / Basic**.
+For this verified **WSL2 Linux x86_64 / Basic** first install, use **Node.js 20+ with npm**, [uv](https://docs.astral.sh/uv/getting-started/installation/), and **persistent CPython 3.12.13 with `venv`** available as `python3`. In the **same WSL terminal** that will run npm, check that `command -v uv` finds the executable. If uv is already installed but not found, add its installation directory to this shell's `PATH` or open a new shell and check again before starting.
 
 ```bash
-npm exec --package=rpnh-bootstrap -- rpnh
+npm exec --package=rpnh-bootstrap@0.1.0 -- rpnh
 ```
 
 Run in a terminal. Confirm npm's first download if prompted, then type `UPDATE` to install and activate Basic. The original `rpnh init` starts automatically. Enter your provider and exact model configuration, then choose `basic`. Initialization saves configuration without signing in or calling a model. Use the managed `rpnh` launcher path printed after activation for later commands.
 
-In a fresh environment this command selects the newest public version through the npm `latest` tag. For this release both `latest` and `next` point to `0.1.0-rc.9`.
+The exact-version command above passed an anonymous first install into a new root, including Basic activation, setup and version readback. npm [dist-tags](https://registry.npmjs.org/-/package/rpnh-bootstrap/dist-tags) list `latest=0.1.0` and `next=0.1.0-rc.9`. The unpinned command was checked for version resolution and status on the already installed generation, not for a second first install. The verified scope excludes upgrades, rollback, macOS, native Windows and optional frontends such as DSH.
 
-To install the command globally:
-
-```bash
-npm install -g rpnh-bootstrap
-rpnh
-```
-
-[Release notes and install scope](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9).
+[Release notes and install scope](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0).
 
 ## What you can do
 
@@ -122,7 +115,7 @@ shared resource Source, see [Multi-user release handoff](examples/multiuser_rele
 
 ## Compatibility and releases
 
-See [RC9 release notes](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) for the WSL2 x86_64 / Basic installation scope. The October 30
+See [v0.1.0 release notes](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) for the WSL2 x86_64 / Basic installation scope. The October 30
 [v0.1.0rc3 wheel and DSH plugin](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc3)
 do **not** include the November 1 source fixes; see the
 [source/release boundary](docs/guides/compatibility.md).

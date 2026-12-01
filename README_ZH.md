@@ -1,4 +1,4 @@
-> [RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) 是 GitHub 预发行。[`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9) 为 WSL2 x86_64／Basic 提供下方首次安装并自动配置的入口。
+> [RPNH v0.1.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) 已在 GitHub 正式发行。[固定 npm 版本 `rpnh-bootstrap@0.1.0`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0) 已通过 WSL2 x86_64／Basic 的匿名首次安装验收。
 
 # RPNH Harness
 
@@ -17,24 +17,17 @@ RPNH 是不绑定特定模型服务商的 Agent 执行框架，用于**构建、
 
 ## 快速开始：通过 npm 安装
 
-公开 RC9 为预发行版，需要 **Node.js 20+（含 npm）**、PATH 中的 `uv` 和**持久 CPython 3.12.13（含 `venv`）**，并让 PATH 中的 `python3` 指向该解释器。此安装路径覆盖 **WSL2 Linux x86_64／Basic**。
+已验证的首次安装范围是 **WSL2 Linux x86_64／Basic**。请准备 **Node.js 20+（含 npm）**、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和**持久 CPython 3.12.13（含 `venv`）**，让 `python3` 指向该解释器。先在**将运行 npm 的同一个 WSL 终端**执行 `command -v uv`。如果 uv 已安装却找不到，将其安装目录加入该终端的 `PATH`，或打开新终端后重新检查，再开始安装。
 
 ```bash
-npm exec --package=rpnh-bootstrap -- rpnh
+npm exec --package=rpnh-bootstrap@0.1.0 -- rpnh
 ```
 
 在终端中运行，按提示确认 npm 首次下载，再输入 `UPDATE` 安装并激活 Basic。随后自动进入原有 `rpnh init`，填写自己的 provider 和精确模型配置，再选择 `basic`。初始化只保存配置，不登录或调用模型。后续命令使用激活后打印的受管 `rpnh` 启动器路径。
 
-在新环境中，上方命令通过 npm 的 `latest` 标签取得最新公开版本。本次发布后，`latest` 和 `next` 均指向 `0.1.0-rc.9`。
+上方固定版本命令已在匿名环境的新安装根通过首次安装、Basic 激活、初始化和版本读回。npm [通道](https://registry.npmjs.org/-/package/rpnh-bootstrap/dist-tags)为 `latest=0.1.0`、`next=0.1.0-rc.9`。不带版本的命令只核验了版本解析和已安装代状态，没有另做一次冷装。验收不涵盖升级、回滚、macOS、原生 Windows 或 DSH 等可选前端。
 
-如需全局安装命令：
-
-```bash
-npm install -g rpnh-bootstrap
-rpnh
-```
-
-[发行说明与安装范围](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9).
+[发行说明与安装范围](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0).
 
 ## 可以做什么
 
@@ -107,7 +100,7 @@ rpnh net --run "$RUN_DIR" --view --no-open
 
 ## 兼容与发布边界
 
-WSL2 x86_64／Basic 安装范围见 [RC9 发行说明](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9)。10 月 30 日发布的
+WSL2 x86_64／Basic 安装范围见 [v0.1.0 发行说明](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0)。10 月 30 日发布的
 [v0.1.0rc3 wheel 与 DSH 插件](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc3)
 **不包含** 11 月 1 日的源码修复；详见[源码与发布包边界](docs/guides/compatibility_ZH.md)。
 

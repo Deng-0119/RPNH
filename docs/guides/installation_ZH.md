@@ -17,28 +17,21 @@ metadata:
 
 ## 通过 npm 安装（推荐）
 
-公开 RC9 为预发行版，需要 **Node.js 20+（含 npm）**、PATH 中的 `uv` 和**持久 CPython 3.12.13（含 `venv`）**，并让 PATH 中的 `python3` 指向该解释器。此安装路径覆盖 **WSL2 Linux x86_64／Basic**。
+已验证的首次安装范围是 **WSL2 Linux x86_64／Basic**。请准备 **Node.js 20+（含 npm）**、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和**持久 CPython 3.12.13（含 `venv`）**，让 `python3` 指向该解释器。先在**将运行 npm 的同一个 WSL 终端**执行 `command -v uv`。如果 uv 已安装却找不到，将其安装目录加入该终端的 `PATH`，或打开新终端后重新检查，再开始安装。
 
 ```bash
-npm exec --package=rpnh-bootstrap -- rpnh
+npm exec --package=rpnh-bootstrap@0.1.0 -- rpnh
 ```
 
 在终端中运行，按提示确认 npm 首次下载，再输入 `UPDATE` 安装并激活 Basic。随后自动进入原有 `rpnh init`，填写自己的 provider 和精确模型配置，再选择 `basic`。初始化只保存配置，不登录或调用模型。后续命令使用激活后打印的受管 `rpnh` 启动器路径。
 
-在新环境中，上方命令通过 npm 的 `latest` 标签取得最新公开版本。本次发布后，`latest` 和 `next` 均指向 `0.1.0-rc.9`。
-
-如需全局安装命令：
-
-```bash
-npm install -g rpnh-bootstrap
-rpnh
-```
+上方固定版本命令已在匿名环境的新安装根通过首次安装、Basic 激活、初始化和版本读回。npm [通道](https://registry.npmjs.org/-/package/rpnh-bootstrap/dist-tags)为 `latest=0.1.0`、`next=0.1.0-rc.9`。不带版本的命令只核验了版本解析和已安装代状态，没有另做一次冷装。验收不涵盖升级、回滚、macOS、原生 Windows 或 DSH 等可选前端。
 
 ## 目标与前提
 从明确指定的 RPNH 源码或 wheel 安装，不调用模型。当前运行支持范围仍是 **Linux（包括 WSL2）**，不支持原生 Windows 和 macOS。`pyproject.toml` 声明 Python `>=3.11`，不等于每个 Python/平台组合均已测试；运行时涉及 Unix socket、POSIX 进程控制和 Linux 进程检查。basic 文本前端不需要 Codex 或 Node。
 
 发行包为 `rpnh-harness`，导入包为 `cpn`，命令为 `rpnh`。
-RC9 源码声明版本为 `0.1.0rc9`。已发布的 Linux／WSL2 Basic 安装方式、固定 npm 版本和实测环境见 [RC9 安装及支持范围](linux-npm-candidate_ZH.md)。请记录实际安装的源码、GitHub wheel 或 npm 引导包来源。
+[GitHub v0.1.0 标签与资产](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0)提供固定源码、应用 wheel、八个依赖 wheel 及两份 v3 清单。RC9 仍是历史预发行，见 [RC9 安装及支持范围](linux-npm-candidate_ZH.md)。请记录实际使用的源码、GitHub wheel 或 npm 引导包来源。
 
 历史 [v0.1.0rc3 发行](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc3)包含 Python wheel 和 stock DSH operator tarball，不含 11 月 1 日的后续源码修正。使用历史适配器前请看[兼容性说明](compatibility_ZH.md)。
 
