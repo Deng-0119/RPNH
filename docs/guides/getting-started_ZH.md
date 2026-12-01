@@ -25,34 +25,19 @@ metadata:
 
 ### 已发布的 npm 快速安装
 
-公开 RC9 为预发行版，需要 **Node.js 20+（含 npm）**、PATH 中的 `uv` 和**持久 CPython 3.12.13（含 `venv`）**，并让 PATH 中的 `python3` 指向该解释器。此安装路径覆盖 **WSL2 Linux x86_64／Basic**。
+首次在 **WSL2 Linux x86_64／Basic** 安装时，按[安装与发行范围](installation_ZH.md)
+使用固定版本的 npm 命令。运行 npm 前，先在同一 WSL 终端执行 `command -v uv`，
+确认能找到 uv。完成首次配置后，使用安装器打印的受管启动器。
 
-```bash
-npm exec --package=rpnh-bootstrap -- rpnh
-```
-
-在终端中运行，按提示确认 npm 首次下载，再输入 `UPDATE` 安装并激活 Basic。随后自动进入原有 `rpnh init`，填写自己的 provider 和精确模型配置，再选择 `basic`。初始化只保存配置，不登录或调用模型。后续命令使用激活后打印的受管 `rpnh` 启动器路径。
-
-在新环境中，上方命令通过 npm 的 `latest` 标签取得最新公开版本。本次发布后，`latest` 和 `next` 均指向 `0.1.0-rc.9`。
-
-复现固定版本时，在新的受管数据根目录执行
-`npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh`，并确认
-`rpnh --version` 返回 `0.1.0rc9`。[RC9 项目指南](../../examples/project_collaboration/README_ZH.md#在-wsl2-上运行-rc9-数据合并案例)给出新目录命令。
-该业务案例需另建环境，安装同版发行 wheel 和案例数据依赖，并使用获准的模型配置；
+历史案例见 [RC9 固定发行](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9)及[当时的 RC9 项目实测](../../examples/project_collaboration/verification/rc9-wsl2/result.json)，它们不是当前安装步骤。
+该业务案例在独立环境使用 RC9 发行 wheel、案例数据依赖与获准的模型配置；
 Basic 快速安装不会为此案例安装依赖。
-
-如需全局安装命令：
-
-```bash
-npm install -g rpnh-bootstrap
-rpnh
-```
 
 ### 原生插件教程：从源码或 wheel 安装
 
 使用 **Linux 或 WSL2，Python 3.11+**。按[安装指南](installation_ZH.md)在独立虚拟环境中安装选定且已认可的 checkout，或由它构建的 wheel。Basic 不需要 Codex 或 Node。该源码安装范围为 Linux／WSL2。
 
-发行包名是 `rpnh-harness`，Python 导入名是 `cpn`，用户命令是 `rpnh`。RC9 源码声明版本为 `0.1.0rc9`。[RC9 Linux／WSL2 安装](linux-npm-candidate_ZH.md)另列 npm 引导包和实测支持范围。请记录实际安装的源码或发行产物。
+发行包名是 `rpnh-harness`，Python 导入名是 `cpn`，用户命令是 `rpnh`。请记录实际安装的精确源码提交或发行产物。
 
 在该环境执行：
 

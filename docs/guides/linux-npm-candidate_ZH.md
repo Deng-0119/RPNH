@@ -14,26 +14,21 @@ metadata:
 
 # Linux、Viewer 与 npm 源码整合
 
-## 当前发行状态
+## 历史 RC9 npm 预发行
+
+当前首次安装请看[安装与分发范围](installation_ZH.md)。本节只记录 RC9。
 
 [RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) 是 GitHub 预发行，npm 包为 [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9)。
 
 公开 RC9 为预发行版，需要 **Node.js 20+（含 npm）**、PATH 中的 `uv` 和**持久 CPython 3.12.13（含 `venv`）**，并让 PATH 中的 `python3` 指向该解释器。此安装路径覆盖 **WSL2 Linux x86_64／Basic**。
 
 ```bash
-npm exec --package=rpnh-bootstrap -- rpnh
+npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh
 ```
 
 在终端中运行，按提示确认 npm 首次下载，再输入 `UPDATE` 安装并激活 Basic。随后自动进入原有 `rpnh init`，填写自己的 provider 和精确模型配置，再选择 `basic`。初始化只保存配置，不登录或调用模型。后续命令使用激活后打印的受管 `rpnh` 启动器路径。
 
-在新环境中，上方命令通过 npm 的 `latest` 标签取得最新公开版本。本次发布后，`latest` 和 `next` 均指向 `0.1.0-rc.9`。
-
-如需全局安装命令：
-
-```bash
-npm install -g rpnh-bootstrap
-rpnh
-```
+RC9 当年的匿名首次安装实测使用了未固定版本的 `npm exec --package=rpnh-bootstrap -- rpnh`。2026 年 11 月发布时，`latest` 与 `next` 都指向 `0.1.0-rc.9`；当次通过 Basic 激活、首次配置及离线 doctor。通道会变动。上面的固定版本命令用于现在复现 RC9，并非当年实测使用的命令。
 
 ## 历史发行证据
 

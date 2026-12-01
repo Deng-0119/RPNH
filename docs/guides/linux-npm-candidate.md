@@ -14,26 +14,21 @@ metadata:
 
 # Linux, Viewer and npm source integration
 
-## Current distribution status
+## Historical RC9 npm prerelease
+
+For a current first install, see [Installation and distribution scope](installation.md). This section documents RC9 only.
 
 [RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) is a GitHub prerelease with [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9) on npm.
 
 For the public RC9 prerelease, use **Node.js 20+ with npm**, `uv` on PATH, and **persistent CPython 3.12.13 with `venv`** available as `python3` on PATH. This installation path covers **WSL2 Linux x86_64 / Basic**.
 
 ```bash
-npm exec --package=rpnh-bootstrap -- rpnh
+npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh
 ```
 
 Run in a terminal. Confirm npm's first download if prompted, then type `UPDATE` to install and activate Basic. The original `rpnh init` starts automatically. Enter your provider and exact model configuration, then choose `basic`. Initialization saves configuration without signing in or calling a model. Use the managed `rpnh` launcher path printed after activation for later commands.
 
-In a fresh environment this command selects the newest public version through the npm `latest` tag. For this release both `latest` and `next` point to `0.1.0-rc.9`.
-
-To install the command globally:
-
-```bash
-npm install -g rpnh-bootstrap
-rpnh
-```
+The original RC9 anonymous first-install test used the unpinned command `npm exec --package=rpnh-bootstrap -- rpnh`. At its November 2026 release, both `latest` and `next` pointed to `0.1.0-rc.9`; the test activated Basic, opened setup and passed the offline doctor check. Tags can change. The pinned command above is for reproducing RC9 now, not the command recorded in that historical test.
 
 ## Earlier release evidence
 

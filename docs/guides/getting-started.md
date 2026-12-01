@@ -28,29 +28,15 @@ record a new installation, runtime test or provider test.
 
 ### Published npm quick install
 
-For the public RC9 prerelease, use **Node.js 20+ with npm**, `uv` on PATH, and **persistent CPython 3.12.13 with `venv`** available as `python3` on PATH. This installation path covers **WSL2 Linux x86_64 / Basic**.
+For a first install on **WSL2 Linux x86_64 / Basic**, follow the pinned npm
+command in [Installation and distribution scope](installation.md). Before
+running npm, check `command -v uv` in the same WSL terminal. After setup, use
+the managed launcher printed by the installer.
 
-```bash
-npm exec --package=rpnh-bootstrap -- rpnh
-```
-
-Run in a terminal. Confirm npm's first download if prompted, then type `UPDATE` to install and activate Basic. The original `rpnh init` starts automatically. Enter your provider and exact model configuration, then choose `basic`. Initialization saves configuration without signing in or calling a model. Use the managed `rpnh` launcher path printed after activation for later commands.
-
-In a fresh environment this command selects the newest public version through the npm `latest` tag. For this release both `latest` and `next` point to `0.1.0-rc.9`.
-
-For a version-specific replay, use `npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh`
-with a fresh managed data root and verify that `rpnh --version` reports
-`0.1.0rc9`. The [RC9 project walkthrough](../../examples/project_collaboration/README.md#run-the-rc9-data-merger-on-wsl2)
-shows the fresh-root command. Its business example needs a separate environment
-with the same release wheel, its data dependencies and an authorized model profile;
-the Basic quick install does not install those project dependencies.
-
-To install the command globally:
-
-```bash
-npm install -g rpnh-bootstrap
-rpnh
-```
+For the historical case, see the [RC9 release](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) and the [recorded RC9 project results](../../examples/project_collaboration/verification/rc9-wsl2/result.json), not the current installation steps.
+Its separate business environment uses the RC9 release wheel, its data
+dependencies and an authorized model profile; the Basic quick install does not
+install those project dependencies.
 
 ### Source or wheel installation for the native plugin walkthrough
 
@@ -59,9 +45,7 @@ to install one approved checkout or a wheel built from it in a dedicated
 virtual environment. Basic needs no Codex or Node. This source installation path covers Linux/WSL2.
 
 The distribution is `rpnh-harness`, Python imports use `cpn`, and the user
-command is `rpnh`. RC9 source declares `0.1.0rc9`. For the separately published
-npm Bootstrap path and its tested limits, see [RC9 Linux/WSL2 installation](linux-npm-candidate.md).
-Record the exact source or release artifact you install.
+command is `rpnh`. Record the exact source revision or release artifact you install.
 
 From that environment:
 
