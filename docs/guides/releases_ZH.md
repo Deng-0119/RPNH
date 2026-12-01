@@ -14,13 +14,13 @@ metadata:
 
 # 版本与发行说明
 
-RPNH 当前处于预发布阶段。Release tag 标识固定源码快照；`main` 与发行 tag 可能指向不同的源码版本。
+Release tag 标识固定源码快照；`main` 与发行 tag 可能指向不同的源码版本。
 
 ## 后续发行的版本号
 
 RC9 之后，正式发行使用[语义化版本](https://semver.org/lang/zh-CN/)：私有开发库和公开库用同名 Git 标签 `vX.Y.Z`，对应 Python wheel 和 npm 包版本为不带 `v` 的 `X.Y.Z`。每版记录两库的验收源码、精确产物及验证证据；两库的 Git 历史不必相同。兼容修复升补丁位，兼容新增功能升次版本，不兼容的正式发行升主版本；`0.y.z` 开发阶段也应明确说明不兼容项，不作为修复静默交付。
 
-候选和归档不占正式版本名。如需预发行，须使用 Python 和 npm 工具实际支持的配对版本，不打正式版标签。历史 RC9 的命名和 npm 通道不因本规则变更。相同发行产物验收并获准后，才发布或调整 npm 通道。当前系列的首个正式版候选目标是 `v0.1.0`，本文不表示已发布。
+候选和归档不占正式版本名。如需预发行，须使用 Python 和 npm 工具实际支持的配对版本，不打正式版标签。历史 RC9 的命名不因本规则变更。相同发行产物验收并获准后，才发布或调整 npm 通道。
 
 ## 选择安装方式
 
@@ -30,7 +30,9 @@ RC9 之后，正式发行使用[语义化版本](https://semver.org/lang/zh-CN/)
 | 指定源码版本 | 使用发布后的修复；记录所选 commit，在隔离环境构建 |
 | 当前 `main` | 跟进当前开发，内容可能不同于最新已上传 wheel |
 
-[RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) 是当前 GitHub 预发行。已发布的 npm 包是 [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9)；发布后 `latest` 与 `next` 均指向 RC9。在 WSL2 Linux x86_64／持久 CPython 3.12.13 的 Basic 范围内，`npm exec --package=rpnh-bootstrap -- rpnh` 已通过匿名全新安装、激活、首次配置与离线 doctor 检查。验收不涵盖升级、回滚、其他平台或可选前端。 前置条件和安装选项见 [RC9 npm 安装指南](linux-npm-candidate_ZH.md)。
+[RPNH v0.1.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) 是正式发行版。WSL2 Linux x86_64（Basic）已验收的固定版本 npm 安装命令和 `uv` 前置要求见[安装指南](installation_ZH.md)。
+
+[RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) 是历史预发行版。要复现 RC9，请按[历史 RC9 npm 安装指南](linux-npm-candidate_ZH.md)使用固定版本 [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9)。当年的匿名全新安装未固定版本；当时 `latest` 与 `next` 均指向 RC9，并在 WSL2 Linux x86_64／持久 CPython 3.12.13（Basic）通过激活、首次配置和离线 doctor 检查。这一结果不涵盖升级、回滚、其他平台或可选前端。
 
 作为历史对照，[RPNH v0.1.0rc8](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc8) 是 GitHub 预发行；[`rpnh-bootstrap@0.1.0-rc.8`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.8) 已发布到 npm。在 WSL2 x86_64／CPython 3.13.12 的 Basic 范围内，GitHub 和 npm 两条匿名路径均通过安装、激活和版本回读。使用 Node.js 20+（含 npm）、PATH 中的 `uv` 和支持 `venv` 的持久 CPython。请固定使用 `npm install -g rpnh-bootstrap@0.1.0-rc.8`，然后运行 `rpnh-bootstrap`。npm 首发时的 `next` 与 `latest` 均指向此预发行，标签不代表稳定版。
 

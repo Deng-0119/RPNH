@@ -14,14 +14,14 @@ metadata:
 
 # Releases and installation choices
 
-RPNH is currently a prerelease. Release tags identify fixed source snapshots;
+Release tags identify fixed source snapshots;
 `main` and a release tag can point to different source versions.
 
 ## Versioning for future releases
 
 Starting with releases after RC9, use [Semantic Versioning](https://semver.org/) for formal releases. The Git tags in both the private development and public repositories are `vX.Y.Z`; the matching Python wheel and npm package use `X.Y.Z` without the `v`. A release record ties the two approved source revisions to the exact artifacts and their verification; the repositories need not have identical Git history. On the same compatibility line, increment the patch for fixes, the minor for compatible new features, and use a major version for a breaking public release. During `0.y.z` development, disclose compatibility breaks explicitly instead of silently shipping them as fixes.
 
-Keep candidates and archive references separate from formal releases. A preview must use the matching coordinates accepted by the chosen Python and npm tooling, and must not be tagged as a final release. Existing RC9 names and package channels are not changed by this policy. Publish or move a distribution tag only after approval and verification of the matching artifacts. The first final release on the current series would be `v0.1.0`; it is not published by this documentation update.
+Keep candidates and archive references separate from formal releases. A preview must use the matching coordinates accepted by the chosen Python and npm tooling, and must not be tagged as a final release. Historical RC9 names are not changed by this policy. Publish or move a distribution tag only after approval and verification of the matching artifacts.
 
 ## Choose an installation
 
@@ -31,7 +31,9 @@ Keep candidates and archive references separate from formal releases. A preview 
 | Selected source revision | Use fixes after a release; record the chosen commit and build in an isolated environment |
 | Current `main` | Follow current development; it may differ from the latest uploaded wheel |
 
-[RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) is the current GitHub prerelease. Its published npm package is [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9); `latest` and `next` both pointed to RC9 after release. Anonymous fresh installation with `npm exec --package=rpnh-bootstrap -- rpnh` passed on WSL2 Linux x86_64 with persistent CPython 3.12.13 (Basic), including activation, first setup, and offline doctor. This does not qualify upgrades, rollback, other platforms, or optional frontends. See the [RC9 npm installation guide](linux-npm-candidate.md) for prerequisites and installation options.
+[RPNH v0.1.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) is the formal release. For the verified, pinned npm installation on WSL2 Linux x86_64 (Basic), including the `uv` requirement, use the [installation guide](installation.md).
+
+[RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) is a historical prerelease. To reproduce it, use the pinned [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9) command in the [historical RC9 npm installation guide](linux-npm-candidate.md). The original anonymous fresh install used an unpinned command when both `latest` and `next` pointed to RC9; it passed activation, first setup and offline doctor on WSL2 Linux x86_64 with persistent CPython 3.12.13 (Basic). That result does not qualify upgrades, rollback, other platforms or optional frontends.
 
 For historical comparison, [RPNH v0.1.0rc8](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc8) is a GitHub prerelease. [`rpnh-bootstrap@0.1.0-rc.8`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.8) is published on npm. Anonymous GitHub and npm installation, activation and version readback passed on WSL2 x86_64 / CPython 3.13.12 (Basic). Use Node.js 20+ with npm, `uv` on PATH, and a persistent CPython with `venv`. Pin `npm install -g rpnh-bootstrap@0.1.0-rc.8`, then run `rpnh-bootstrap`. At first publication, both `next` and `latest` pointed to RC8; this is not a stable release.
 

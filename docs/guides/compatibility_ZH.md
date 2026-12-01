@@ -62,7 +62,9 @@ profile，均不是当前默认值。客户端发现响应不表示已安装插�
 
 ## 源码与发布包
 
-[RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) 是当前 GitHub 预发行。已发布的 npm 包是 [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9)；发布后 `latest` 与 `next` 均指向 RC9。在 WSL2 Linux x86_64／持久 CPython 3.12.13 的 Basic 范围内，`npm exec --package=rpnh-bootstrap -- rpnh` 已通过匿名全新安装、激活、首次配置与离线 doctor 检查。验收不涵盖升级、回滚、其他平台或可选前端。 既有前端证据仍以各自版本和原验收范围为准。
+[RPNH v0.1.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) 是正式发行版。WSL2 Linux x86_64（Basic）已验收的固定版本 npm 安装命令和 `uv` 前置要求见[安装指南](installation_ZH.md)。
+
+[RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) 是历史预发行版。要复现 RC9，请按[历史 RC9 npm 安装指南](linux-npm-candidate_ZH.md)使用固定版本 [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9)。当年的匿名全新安装未固定版本；当时 `latest` 与 `next` 均指向 RC9，并在 WSL2 Linux x86_64／持久 CPython 3.12.13（Basic）通过激活、首次配置和离线 doctor 检查。这一结果不涵盖升级、回滚、其他平台或可选前端。既有前端证据仍以各自版本和原验收范围为准。
 
 作为历史对照，[RPNH v0.1.0rc8](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc8) 是 GitHub 预发行；[`rpnh-bootstrap@0.1.0-rc.8`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.8) 已发布到 npm。在 WSL2 x86_64／CPython 3.13.12 的 Basic 范围内，GitHub 和 npm 两条匿名路径均通过安装、激活和版本回读。见[发行范围](releases_ZH.md)。10 月 30 日发布的
 [v0.1.0rc3](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc3)
