@@ -91,6 +91,14 @@ rpnh net --run "$RUN_DIR" --view --no-open
 
 接下来若想运行带 agent 阶段但不调用 provider 的工作流，阅读[混合示例复制修改教程](examples_ZH.md)。其中脚本模型是确定性 fixture，不是真实模型测评。完整 agent 协作项目见[项目示例](../../examples/project_collaboration/README_ZH.md)及[操作指南](project-entry_ZH.md)。
 
+无需运行模型也可以[核验 RC9 数据合并的真实留存结果](https://github.com/Deng-0119/RPNH/tree/8d0e13928ec129839c9462a10c996555826e2dc2/examples/project_collaboration/verification/rc9-wsl2)。检出提交 `8d0e13928ec129839c9462a10c996555826e2dc2`，在仓库根目录用装有 pandas 和 PyArrow 的 Python 环境运行：
+
+```bash
+python -B examples/project_collaboration/verification/rc9-wsl2/verify_published_outputs.py
+```
+
+源端和接收端两份归档项目各应通过 3/3 条原断言（仅适配路径）。这不会重跑工作流、测试检查点续接或验证当前稳定版。
+
 ## 4. 准备好后再配置模型
 
 在交互式终端执行：

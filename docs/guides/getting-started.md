@@ -130,6 +130,14 @@ For a complete agent collaboration project, use the
 [project example](../../examples/project_collaboration/README.md) and its
 [operator guide](project-entry.md).
 
+To check a real result without running a model, [check the archived RC9 data-merger outputs](https://github.com/Deng-0119/RPNH/tree/8d0e13928ec129839c9462a10c996555826e2dc2/examples/project_collaboration/verification/rc9-wsl2). From a checkout of commit `8d0e13928ec129839c9462a10c996555826e2dc2`, run this from the repository root in a Python environment with pandas and PyArrow:
+
+```bash
+python -B examples/project_collaboration/verification/rc9-wsl2/verify_published_outputs.py
+```
+
+Expect 3/3 original assertions for each archived project (source and receiver; paths adapted). This does not rerun the workflow, test checkpoint recovery, or validate the current stable release.
+
 ## 4. Configure a model when you are ready
 
 In an interactive terminal:
