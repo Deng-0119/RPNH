@@ -12,7 +12,15 @@ In the recorded journey, both independent projects completed the original task w
 
 1. Install the public RC9 application. The [npm installation guide](../../README.md#quick-start-install-from-npm) lists the Node.js, npm, uv and CPython prerequisites. The default npm command installed `rpnh-bootstrap@0.1.0-rc.9` and activated RPNH `0.1.0rc9` in the November 24 run.
 
-   Reproduce this run in a fresh managed root; otherwise the launcher reuses an existing installation. In the same terminal, set `export XDG_DATA_HOME="$(mktemp -d)"`, then pin the bootstrap with `npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh`. Before continuing, check that the managed `rpnh --version` reports `0.1.0rc9`. If it does not, do not record the run as RC9.
+   Reproduce this run in a fresh managed root; otherwise the launcher reuses an existing installation. In the same terminal, set `export XDG_DATA_HOME="$(mktemp -d)"`, then pin the bootstrap with `npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh`.
+
+   Check the active managed installation before continuing (no release refresh):
+
+   ```sh
+   "$XDG_DATA_HOME/rpnh/bin/rpnh" update status --root "$XDG_DATA_HOME/rpnh" --json
+   ```
+
+   Check that `discovery.current.rpnh_version` is `0.1.0rc9`. This checks the managed root, not the separate case environment in step 2.
 2. Get the example from the matching Git tag. It contains the project seed, JSON/CSV/Parquet inputs, and the original verifier. The managed Basic environment passed the driver help check. The project preflight also requires pandas and PyArrow. From an empty working directory outside the checkout, use CPython 3.12.13 to prepare a separate case environment with the same release wheel.
 
 ```sh
@@ -23,9 +31,12 @@ PYTHON="$PWD/.rc9-case/bin/python"
 uv pip install --python "$PYTHON" \
   'https://github.com/Deng-0119/RPNH/releases/download/v0.1.0rc9/rpnh_harness-0.1.0rc9-py3-none-any.whl' \
   'pandas==3.0.3' 'pyarrow==24.0.0'
+"$PYTHON" -I -c 'from importlib.metadata import version; print(version("rpnh-harness"))'
 SCENARIO="$EXAMPLE_SOURCE/examples/project_collaboration/scenario"
 env -u PYTHONPATH "$PYTHON" "$SCENARIO/operate_project.py" --help
 ```
+
+The version check in the code block uses the case interpreter itself. It must print `0.1.0rc9` before you run the business case.
 
 For the business run, set `PROJECT_RUN_ROOT` to a fresh, short absolute path and `APPROVED_PROFILE` to your authorized local execution profile. The model and account must be approved for both runs. The driver starts two local projects on this machine. The second imports the merged project definition before the first produces any answers. Each project runs its own implementer and reviewer.
 

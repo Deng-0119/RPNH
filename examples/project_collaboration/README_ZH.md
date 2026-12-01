@@ -12,7 +12,15 @@
 
 1. 用公开 npm 包安装 RC9。[npm 安装说明](../../README_ZH.md)列出了 Node.js、npm、uv 和 CPython 的要求。11 月 24 日实测时，默认命令取得 `rpnh-bootstrap@0.1.0-rc.9`，激活 RPNH `0.1.0rc9`。
 
-   复现这一轮请使用全新的受管安装根目录，否则引导器会沿用已有安装。先在同一终端执行 `export XDG_DATA_HOME="$(mktemp -d)"`，再用 `npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh` 固定引导包。继续前，核对受管 `rpnh --version` 读回 `0.1.0rc9`；如果未取得这个版本，不把本次运行记为 RC9。
+   复现这一轮请使用全新的受管安装根目录，否则引导器会沿用已有安装。先在同一终端执行 `export XDG_DATA_HOME="$(mktemp -d)"`，再用 `npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh` 固定引导包。
+
+   继续前，查询当前受管安装（不刷新发行列表）：
+
+   ```sh
+   "$XDG_DATA_HOME/rpnh/bin/rpnh" update status --root "$XDG_DATA_HOME/rpnh" --json
+   ```
+
+   确认 `discovery.current.rpnh_version` 为 `0.1.0rc9`。这核对的是受管安装根，不是第 2 步的独立案例环境。
 2. 从同一 Git 标签获取案例，其中包含项目种子、JSON／CSV／Parquet 输入和原验收器。受管 Basic 环境可以打开驱动帮助。项目预检还要求 pandas 和 PyArrow。从源码树以外的全新工作目录开始，用 CPython 3.12.13 创建独立的案例环境，装入同一个发行 wheel。
 
 ```sh
@@ -23,9 +31,12 @@ PYTHON="$PWD/.rc9-case/bin/python"
 uv pip install --python "$PYTHON" \
   'https://github.com/Deng-0119/RPNH/releases/download/v0.1.0rc9/rpnh_harness-0.1.0rc9-py3-none-any.whl' \
   'pandas==3.0.3' 'pyarrow==24.0.0'
+"$PYTHON" -I -c 'from importlib.metadata import version; print(version("rpnh-harness"))'
 SCENARIO="$EXAMPLE_SOURCE/examples/project_collaboration/scenario"
 env -u PYTHONPATH "$PYTHON" "$SCENARIO/operate_project.py" --help
 ```
+
+上面使用案例环境自己的 Python 读取安装版本。运行业务案例前，确认该命令输出 `0.1.0rc9`。
 
 运行前，将 `PROJECT_RUN_ROOT` 设为尚未创建的短绝对路径，将 `APPROVED_PROFILE` 设为已获准用于这两次运行的本地模型配置。驱动在同一台机器上创建两个项目。第二个项目在第一个项目产出答案前导入合并后的定义，然后两个项目分别使用自己的实现者和审阅者完成原题。
 
