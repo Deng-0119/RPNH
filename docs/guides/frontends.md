@@ -32,6 +32,12 @@ rpnh frontend setup dsh
 rpnh frontend setup basic
 ```
 
+Use `rpnh frontend list` to check readiness on this machine, not which frontend
+is selected. Use `rpnh config frontend` with no arguments to read the saved
+default and any saved compatibility profiles. A saved choice can be unready;
+a ready entry need not be selected. Changing the default does not uninstall
+the previous client or change the frontend saved for an existing session.
+
 `rpnh frontend` and `setup` configure a choice without opening a conversation
 or calling a model. Compatible installed clients are reused. Missing clients
 are installed into `frontends/` beside the RPNH preferences, leaving global

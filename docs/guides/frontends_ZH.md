@@ -30,6 +30,10 @@ rpnh frontend setup dsh
 rpnh frontend setup basic
 ```
 
+`rpnh frontend list` 检查本机前端是否就绪，不显示哪项已选中。运行不带参数的
+`rpnh config frontend` 可读取已保存的默认前端和兼容性配置。已选项可能尚未就绪，
+就绪项也不一定已选。更改默认项不会卸载之前的客户端，也不会改写已有会话保存的前端。
+
 `rpnh frontend` 和 `setup` 只配置选择，不打开对话、不调用模型。兼容的已安装客户端
 会直接复用；缺失的客户端安装到 RPNH 偏好文件旁的 `frontends/`，不替换全局客户端。
 Codex／OpenCode 安装需要 Node 和 npm；DSH Web 需要 Git、Node `>=24.9.0`，
