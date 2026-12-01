@@ -24,6 +24,11 @@
 
 ## 项目预览：复制、共创与复用
 
+| 想运行什么 | 从哪里开始 | 如何判断证据范围 |
+|---|---|---|
+| 有 Agent 和独立接收端的原基准任务 | [WSL2 上的 RC9 多源合并](project_collaboration/README_ZH.md#在-wsl2-上运行-rc9-数据合并案例) | [公开回执 3/3 + 3/3](project_collaboration/verification/rc9-wsl2/result.json)，独立环境用同版发行 wheel，需获准模型、pandas 与 PyArrow。 |
+| 无模型的业务流程 | [原生电费结算案例](user_collaboration/native_billing/README_ZH.md#运行与查看) | [原生历史证据](user_collaboration/native_billing/figures/provenance.json)，合成输入、真实运行的原 Registry，不是 RC9 重跑。 |
+
 在 WSL2 上，[2026 年 11 月 24 日公开 RC9 实测](project_collaboration/verification/rc9-wsl2/result.json)使用独立环境中的正式发行 wheel，两端各通过 3 条仅调整输出路径的原断言；未运行原 `test.sh`。[复现步骤](project_collaboration/README_ZH.md#在-wsl2-上运行-rc9-数据合并案例)。
 
 完整项目旅程从[复制、共创并复用同一 Agent 项目](project_collaboration/README_ZH.md)开始：
@@ -36,6 +41,12 @@
 [![source 完成态业务 PN：implementer／reviewer，五节点六弧。](project_collaboration/figures/source-petri.png)](project_collaboration/figures/source-petri.png)
 
 [原尺寸 PN](project_collaboration/figures/source-petri.png) · [精确观察与来源](project_collaboration/figures/source-petri.json) · [捕获记录](project_collaboration/figures/provenance.json)
+
+在当前公库 checkout 根目录安装评分依赖（pandas、PyArrow 和 pytest）后，可用下列命令离线重新核对已公开的产物，不启动 RPNH 或模型：
+
+```sh
+python -B examples/project_collaboration/verification/rc9-wsl2/verify_published_outputs.py
+```
 
 ## Agent 与角色工作流
 

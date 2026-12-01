@@ -35,6 +35,12 @@ npm exec --package=rpnh-bootstrap -- rpnh
 
 在新环境中，上方命令通过 npm 的 `latest` 标签取得最新公开版本。本次发布后，`latest` 和 `next` 均指向 `0.1.0-rc.9`。
 
+复现固定版本时，在新的受管数据根目录执行
+`npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh`，并确认
+`rpnh --version` 返回 `0.1.0rc9`。[RC9 项目指南](../../examples/project_collaboration/README_ZH.md#在-wsl2-上运行-rc9-数据合并案例)给出新目录命令。
+该业务案例需另建环境，安装同版发行 wheel 和案例数据依赖，并使用获准的模型配置；
+Basic 快速安装不会为此案例安装依赖。
+
 如需全局安装命令：
 
 ```bash

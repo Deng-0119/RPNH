@@ -94,19 +94,16 @@ rpnh net --run "$RUN_DIR" --view --no-open
 
 ## 看一个完整项目
 
-先按上面的 npm 命令安装 RPNH，再获取 [RC9 项目案例和数据](examples/project_collaboration/README_ZH.md#在-wsl2-上运行-rc9-数据合并案例)。两个本地项目分别完成了数据合并，各通过 3/3 条断言。业务运行使用装有 RC9 发行 wheel、pandas 和 PyArrow 的独立环境。
-
-| 目标 | 案例 | 可以看到什么 |
+| 项目 | 已记录结果 | 如何复现 |
 |---|---|---|
-| 将 Agent 与已有代码组合 | [混合汇总](examples/hybrid_summary/README_ZH.md) | Agent → 原生计算 → Agent；默认脚本化，真实模型路线需显式选择 |
-| 协作修改并复用项目 | [项目协作](examples/project_collaboration/README_ZH.md) | 受控贡献者解决定义冲突；Implementer／Reviewer Agent 执行业务，包含独立接收端运行 |
-| 让独立角色围绕共享资源协作 | [多用户发布交接](examples/multiuser_release_handoff/README_ZH.md) | 四个任务 Registry 与独立资源 Source，已记录的角色交接及资源版本 |
+| Terminal-Bench 2 多源数据合并 | 源项目与独立接收项目各通过 3/3 条原 Python 断言，只调整了输出路径。见 [2026-11-24 的 RC9 回执](examples/project_collaboration/verification/rc9-wsl2/result.json)。 | [在 WSL2 上运行 RC9 案例](examples/project_collaboration/README_ZH.md#在-wsl2-上运行-rc9-数据合并案例)。npm 安装 Basic；业务另用同一公开发行 wheel、pandas、PyArrow 和获准的模型配置。未运行上游 `test.sh`。 |
+| 十操作电费结算 | Owner 采用两次前后相接的贡献后，[原生历史运行](examples/user_collaboration/native_billing/README_ZH.md#历史结果与源码身份)得到 **2.000 kWh／人民币 1.70 元**。业务输入是合成数据。 | [运行电费案例并打开 Viewer](examples/user_collaboration/native_billing/README_ZH.md#运行与查看)。用兼容的源码 checkout 和新工作目录，无模型或 provider 调用；历史记录不代表 RC9 已验。 |
 
-[![项目协作案例中已记录的业务 PetriNet：Implementer 与 Reviewer](examples/project_collaboration/figures/source-petri.png)](examples/project_collaboration/figures/source-petri.png)
+[![RC9 数据合并：源项目业务 PetriNet](examples/project_collaboration/verification/rc9-wsl2/source/business-pn.png)](examples/project_collaboration/verification/rc9-wsl2/source/business-pn.png)
 
-**已记录的项目运行：**官方只读 Viewer 展示 Implementer 向 Reviewer 交接工作。
-案例说明将这次执行与定义修订、显式采用和独立接收端复用联系起来。
-这是历史截图；[完整案例](examples/project_collaboration/README_ZH.md)保留其来源与验收范围。
+上图是 RC9 实测的源项目。可在[案例页](examples/project_collaboration/README_ZH.md#在-wsl2-上运行-rc9-数据合并案例)核对独立接收项目的图和两端回执。
+更小的模型与程序协作案例见[混合汇总](examples/hybrid_summary/README_ZH.md)，
+多个独立角色围绕共享资源 Source 的流程见[多用户发布交接](examples/multiuser_release_handoff/README_ZH.md)。
 
 ## 兼容与发布边界
 

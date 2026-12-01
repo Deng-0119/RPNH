@@ -107,21 +107,18 @@ No provider is preselected.
 
 ## See RPNH in a complete project
 
-Install RPNH with the npm command above, then get the [RC9 project example and its data](examples/project_collaboration/README.md#run-the-rc9-data-merger-on-wsl2). Two local projects independently ran the data merger and passed 3/3 assertions each. The business run used a separate environment with the RC9 release wheel, pandas and PyArrow.
-
-| Goal | Example | What to expect |
+| Project | Recorded result | Reproduce it |
 |---|---|---|
-| Combine agents with existing code | [Hybrid summary](examples/hybrid_summary/README.md) | Agent → native calculation → Agent; scripted by default, with an explicitly selected live-model route |
-| Collaborate on and reuse a project | [Project collaboration](examples/project_collaboration/README.md) | Controlled contributors resolve a definition conflict; implementer/reviewer agents execute the task, including an independent receiver run |
-| Coordinate independent roles around shared resources | [Multi-user release handoff](examples/multiuser_release_handoff/README.md) | Four task Registries and a separate resource Source; recorded role handoffs and resource versions |
+| Terminal-Bench 2 multi-source data merge | The source and independent receiver each passed 3/3 original Python assertions, with only the output paths adapted. See the [2026-11-24 RC9 result](examples/project_collaboration/verification/rc9-wsl2/result.json). | [RC9 on WSL2](examples/project_collaboration/README.md#run-the-rc9-data-merger-on-wsl2). npm installs Basic; the business runs use the same published wheel in a separate Python environment with pandas, PyArrow and an authorized model profile. The upstream `test.sh` was not run. |
+| Ten-operation electricity billing | The [historical native run](examples/user_collaboration/native_billing/README.md#historical-result-and-source-identity) produced **2.000 kWh / CNY 1.70** after the owner adopted two sequential contributions. Its business inputs are synthetic. | [Run the billing example and open its Viewer](examples/user_collaboration/native_billing/README.md#run-and-inspect). Use a compatible source checkout and a fresh work directory. No model or provider calls. The older recording does not certify RC9. |
 
-[![Recorded project collaboration business PetriNet: Implementer and Reviewer](examples/project_collaboration/figures/source-petri.png)](examples/project_collaboration/figures/source-petri.png)
+[![RC9 data merger: source project's business PetriNet](examples/project_collaboration/verification/rc9-wsl2/source/business-pn.png)](examples/project_collaboration/verification/rc9-wsl2/source/business-pn.png)
 
-**Recorded project run:** an Implementer hands work to a Reviewer in the official
-read-only Viewer. The walkthrough connects this execution to definition revisions,
-explicit adoption and independent receiver reuse. This is a historical capture;
-[the complete case](examples/project_collaboration/README.md) retains its
-provenance and validation scope.
+The image shows the source project in the recorded RC9 run. Its
+[separate receiver view and result record](examples/project_collaboration/README.md#run-the-rc9-data-merger-on-wsl2)
+show what each project did. For a smaller model–program workflow, see
+[Hybrid summary](examples/hybrid_summary/README.md). For independent roles around a
+shared resource Source, see [Multi-user release handoff](examples/multiuser_release_handoff/README.md).
 
 ## Compatibility and releases
 

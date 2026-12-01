@@ -24,7 +24,18 @@ Choose by modeled object: agent workflows describe task responsibilities and han
 
 ## Project preview: copy, co-create and reuse
 
+| If you want to run… | Use | Keep the evidence separate |
+|---|---|---|
+| A benchmark-derived task with agents and an independent receiver | [RC9 multi-source merger on WSL2](project_collaboration/README.md#run-the-rc9-data-merger-on-wsl2) | [Published 3/3 + 3/3 result](project_collaboration/verification/rc9-wsl2/result.json), same release wheel in a separate environment; authorized model, pandas and PyArrow required. |
+| A business workflow without a model | [Native billing walkthrough](user_collaboration/native_billing/README.md#run-and-inspect) | [Dated native evidence](user_collaboration/native_billing/figures/provenance.json), synthetic input and a real original Registry run; not an RC9 replay. |
+
 The [2026-11-24 public RC9 replay](project_collaboration/verification/rc9-wsl2/result.json) passed all three path-adapted original assertions in each of two projects on WSL2, using the published wheel in a separate environment. The original `test.sh` was not run. [Run instructions](project_collaboration/README.md#run-the-rc9-data-merger-on-wsl2).
+
+To re-score the published results without starting RPNH or a model, run this from the current public checkout with the example scorer dependencies (pandas, PyArrow and pytest):
+
+```sh
+python -B examples/project_collaboration/verification/rc9-wsl2/verify_published_outputs.py
+```
 
 Start with [copy, co-create and reuse one agent project](project_collaboration/README.md)
 for the complete project journey: resolve two contributors' conflicts into original

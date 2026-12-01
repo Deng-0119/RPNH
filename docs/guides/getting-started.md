@@ -38,6 +38,13 @@ Run in a terminal. Confirm npm's first download if prompted, then type `UPDATE` 
 
 In a fresh environment this command selects the newest public version through the npm `latest` tag. For this release both `latest` and `next` point to `0.1.0-rc.9`.
 
+For a version-specific replay, use `npm exec --package=rpnh-bootstrap@0.1.0-rc.9 -- rpnh`
+with a fresh managed data root and verify that `rpnh --version` reports
+`0.1.0rc9`. The [RC9 project walkthrough](../../examples/project_collaboration/README.md#run-the-rc9-data-merger-on-wsl2)
+shows the fresh-root command. Its business example needs a separate environment
+with the same release wheel, its data dependencies and an authorized model profile;
+the Basic quick install does not install those project dependencies.
+
 To install the command globally:
 
 ```bash
