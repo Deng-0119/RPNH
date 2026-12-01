@@ -97,6 +97,12 @@ Web assets. Web requires Node `>=24.9.0` and pnpm `11.28.5`. Install the
 checkout's dependencies with `pnpm install --frozen-lockfile --ignore-scripts`
 before launching.
 
+The rc.5 setup command below is for a standalone RPNH environment, not the
+managed Basic installation from the public RC9 npm quick start. In that managed
+installation the command reports that a new installation generation is required;
+it does not install DSH or change the active generation. Keep the Basic root
+untouched and use a separate RPNH environment, configuration and checkout to try rc.5.
+
 To prepare and save the rc.5 candidate explicitly:
 
 ```bash

@@ -80,6 +80,10 @@ MainSession；不支持原生文件上传、任意创建会话、workspace 编�
 和 Web 资源。Web 要求 Node `>=24.9.0` 与 pnpm `11.28.5`；启动前先在 checkout 中
 执行 `pnpm install --frozen-lockfile --ignore-scripts` 安装依赖。
 
+下面的 rc.5 配置命令用于独立 RPNH 环境，不用于公开 RC9 npm 快速入门创建的受管 Basic 安装。
+在该受管安装中，命令会提示需要新的安装代，不会安装 DSH 或改变当前安装代。
+如需试用 rc.5，保留 Basic 安装根不动，使用独立的 RPNH 环境、配置和 checkout。
+
 显式准备并保存 rc.5 候选：
 
 ```bash
