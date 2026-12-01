@@ -28,6 +28,24 @@ task protocol: arbitrary prompt/graph changes may require editing
 `examples/_support/scripted_model.py` or explicitly authorizing a live profile.
 Scripted runs still require supported local process/IPC permissions.
 
+The runner defaults to the bundled `examples/native_plugin/plugins.json`.
+Installing another plugin does not select it for this workflow. To substitute a
+compatible native operation, use the same plugin configuration to list
+operations and run your graph. Follow the [complete copy-and-edit guide](https://github.com/Deng-0119/RPNH/blob/main/docs/guides/examples.md#change-a-dependency-complete-hybrid-copy) to prepare the two files, then run from the export or source root. Replace both absolute paths with your own files:
+
+```bash
+rpnh plugins --config /absolute/path/to/my-plugins.json list
+DEMO_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/rpnh-hybrid.XXXXXX")"
+python examples/hybrid_summary/run.py --run-dir "$DEMO_ROOT/run" \
+  --graph /absolute/path/to/my-graph.json --plugins /absolute/path/to/my-plugins.json
+```
+
+Copy the listed operation's `selector` into the replacement node's
+`execution.plugin`. Preserve the input/output contract expected by the graph
+and scripted fixture. Listing confirms the configured catalog, not workflow
+execution; there is no fallback to the bundled plugin if the selector is
+missing from your chosen catalog.
+
 This three-node DAG reads `graph.json` and executes it through
 `AgentWorkflowGraph` and `run_agent_task`:
 
