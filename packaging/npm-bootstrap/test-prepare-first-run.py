@@ -27,10 +27,10 @@ class PackageAssemblyTests(TestCase):
         self.license.write_text("MIT fixture\n")
         self.output = self.root / "package"
 
-    def assemble(self, *options, version="0.1.0-rc.9"):
+    def assemble(self, *options, version="0.1.0-rc.9", launcher_source=SOURCE):
         return subprocess.run([
             sys.executable, str(SOURCE / "prepare_first_run_candidate.py"),
-            "--convenience-source", str(SOURCE), "--launcher-source", str(SOURCE),
+            "--convenience-source", str(SOURCE), "--launcher-source", str(launcher_source),
             "--wheel", str(self.wheel), "--npm-version", version,
             "--output", str(self.output), "--license", str(self.license), *options,
         ], capture_output=True, text=True)
@@ -109,6 +109,29 @@ class PackageAssemblyTests(TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("wheel and npm version must agree", result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_invalid_launcher_binding_leaves_output_available_for_retry(self):
+        marker = "./release-bootstrap.mjs"
+        original = (SOURCE / "first-run.mjs").read_text(encoding="utf-8")
+        self.assertEqual(original.count(marker), 1)
+        for count, content in (
+            (0, original.replace(marker, "./stale-bootstrap.mjs")),
+            (2, original + f"\n// {marker}\n"),
+        ):
+            with self.subTest(binding_count=count):
+                self.assertEqual(content.count(marker), count)
+                launcher = self.root / f"launcher-{count}"
+                launcher.mkdir()
+                (launcher / "launch.mjs").write_bytes((SOURCE / "launch.mjs").read_bytes())
+                (launcher / "first-run.mjs").write_text(content, encoding="utf-8")
+                self.output = self.root / f"package-{count}"
+                result = self.assemble("--public-preview", launcher_source=launcher)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("expected one explicit legacy binding", result.stderr)
+                self.assertFalse(self.output.exists())
+                retry = self.assemble("--public-preview")
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertEqual(self.package()["name"], "rpnh-bootstrap")
 
 
 if __name__ == "__main__":

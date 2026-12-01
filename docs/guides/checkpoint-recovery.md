@@ -33,8 +33,11 @@ not copy or edit a Registry to make it visible.
 
 ## Safe latest-checkpoint continuation
 
-Open the exact owner session from any shell or host context. Use Basic for the
-RPNH task-control commands:
+From a shell in the same supported Linux/WSL2 installation, use the original
+`SESSION_DIR`. Keep the saved execution and adapter configurations at their
+original paths, and do not switch profiles or adapters. If installed through
+npm, use that installation’s managed launcher. Use Basic for the RPNH
+task-control commands:
 
 ```bash
 : "${SESSION_DIR:?Set the existing owning session directory}"

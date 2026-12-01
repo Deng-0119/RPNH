@@ -61,7 +61,7 @@ Use the shared main session in a browser:
 
 ```bash
 rpnh config frontend dsh --dsh-source /absolute/path/to/deepseek-harness
-rpnh --session-dir ./main-session
+rpnh --frontend dsh --session-dir ./main-session
 # After exiting this frontend, reopen the same root in Basic:
 rpnh --frontend basic --resume ./main-session
 ```

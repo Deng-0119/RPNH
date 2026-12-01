@@ -30,8 +30,9 @@ Registry 来让它“可见”。
 
 ## 安全续接最近 checkpoint
 
-可以从任意 shell 或 host 上下文重开精确 owner session；RPNH task-control 命令使用
-Basic 前端：
+在原来受支持的 Linux／WSL2 安装环境中打开终端，使用原 `SESSION_DIR`。保留原执行配置和
+适配器配置及其路径，不切换配置或适配器。若通过 npm 安装，请使用该安装的受管启动器。
+RPNH task-control 命令使用 Basic 前端：
 
 ```bash
 : "${SESSION_DIR:?Set the existing owning session directory}"

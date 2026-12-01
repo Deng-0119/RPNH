@@ -30,11 +30,11 @@ if expected.group(1)=='0.1.0' and int(expected.group(2))<=8:
  p.error('do not reuse a historical version for a first-run candidate')
 if not all((source/name).is_file() for name in ('launch.mjs','first-run.mjs')):p.error('launcher-source must contain original launch.mjs and candidate first-run.mjs')
 if not (a.convenience_source/'convenience.mjs').is_file() or not a.license.is_file():p.error('convenience source or license missing')
+first=(source/'first-run.mjs').read_text(encoding='utf-8')
+if first.count('./release-bootstrap.mjs')!=1:raise ValueError('expected one explicit legacy binding in short command')
 a.output.mkdir(parents=True);(a.output/'controller').mkdir()
 shutil.copyfile(a.wheel,a.output/'controller'/a.wheel.name)
 shutil.copyfile(a.convenience_source/'convenience.mjs',a.output/'convenience.mjs');shutil.copyfile(source/'launch.mjs',a.output/'launch.mjs');shutil.copyfile(a.license,a.output/'LICENSE')
-first=(source/'first-run.mjs').read_text(encoding='utf-8')
-if first.count('./release-bootstrap.mjs')!=1:raise ValueError('expected one explicit legacy binding in short command')
 (a.output/'first-run.mjs').write_text(first.replace('./release-bootstrap.mjs','./entry.mjs'),encoding='utf-8')
 (a.output/'first-run.mjs').chmod(0o755)
 package={'name':'rpnh-bootstrap','version':a.npm_version,'private':True,'description':'RPNH bootstrap transport with exact bundled controller','type':'module','license':'MIT','repository':{'type':'git','url':'git+https://github.com/Deng-0119/RPNH.git','directory':'packaging/npm-bootstrap'},'engines':{'node':'>=20'},'bin':{'rpnh-bootstrap':'entry.mjs','rpnh':'first-run.mjs'},'files':['entry.mjs','first-run.mjs','launch.mjs','convenience.mjs','controller/','README.md','LICENSE']}

@@ -38,6 +38,8 @@ env -u PYTHONPATH "$PYTHON" "$SCENARIO/operate_project.py" \
 
 Both projects produced `merged_users.parquet`, `conflicts.json`, an implementation and a review. Each passed the three original Python assertions with only the output paths adapted. The full upstream container and `test.sh` were outside this run. The [RC9 results and Viewer evidence](verification/rc9-wsl2/result.json) record the release-wheel business run separately from the npm installation check.
 
+The four views below show RC9 business nets and selected firings. Use the [RC9 result record](verification/rc9-wsl2/result.json) for each project's terminal status; the 17 captures from October are separate [historical evidence](#capture-provenance-and-observation-positions).
+
 [Source business net](verification/rc9-wsl2/source/business-pn.png) · [Source implementer firing](verification/rc9-wsl2/source/implementer-firing.png) · [Receiver business net](verification/rc9-wsl2/receiver/business-pn.png) · [Receiver reviewer firing](verification/rc9-wsl2/receiver/reviewer-firing.png)
 
 The [source merge checkpoint](verification/rc9-wsl2/source/merge-checkpoint.png) shows adoption at cut 583. Its detailed contribution panel was unavailable in this run. The [result record](verification/rc9-wsl2/result.json) ties that checkpoint to the original two-parent merge and its adoption receipt.

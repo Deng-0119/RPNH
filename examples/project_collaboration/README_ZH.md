@@ -38,6 +38,8 @@ env -u PYTHONPATH "$PYTHON" "$SCENARIO/operate_project.py" \
 
 两个项目均交付了 `merged_users.parquet`、`conflicts.json`、实现代码和审阅报告。两边各通过三条原始 Python 断言，仅适配了输出路径。上游容器和 `test.sh` 未运行。[RC9 结果和 Viewer 证据](verification/rc9-wsl2/result.json)分别记录了 npm 安装和同版发行 wheel 的真实业务结果。
 
+下列四张图展示 RC9 的业务网和选定 firing；两端项目的终态以 [RC9 结果记录](verification/rc9-wsl2/result.json)为准。10 月的 17 张图是另一组[历史证据](#捕获来源与观察位置)。
+
 [第一个项目的业务网](verification/rc9-wsl2/source/business-pn.png) · [实现者的执行记录](verification/rc9-wsl2/source/implementer-firing.png) · [第二个项目的业务网](verification/rc9-wsl2/receiver/business-pn.png) · [审阅者的执行记录](verification/rc9-wsl2/receiver/reviewer-firing.png)
 
 [第一个项目的合并检查点](verification/rc9-wsl2/source/merge-checkpoint.png)显示了第 583 个事件位置的采用状态。本次在该检查点未能打开贡献者明细。[结果记录](verification/rc9-wsl2/result.json)保留了该检查点与原合并版本、两个父版本及采用回执的对应关系。

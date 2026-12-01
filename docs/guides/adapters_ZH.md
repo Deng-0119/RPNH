@@ -56,7 +56,7 @@ Codex 协议 thread ID 与 `.frontends/codex.json` 都是可重建的展示 meta
 
 ```bash
 rpnh config frontend dsh --dsh-source /absolute/path/to/deepseek-harness
-rpnh --session-dir ./main-session
+rpnh --frontend dsh --session-dir ./main-session
 # 退出当前前端后，用 Basic 重开同一 root：
 rpnh --frontend basic --resume ./main-session
 ```
