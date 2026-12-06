@@ -35,7 +35,8 @@ def token(number, place="step.request", **changes):
 
 def make_input(*, outcomes=("complete",), retry=False, occurrences=1, ordinary_read=False,
                colours=(), guard=None, output_weight=1, count_scope=None, lease=False,
-               policy=None, fragment_transform=None, output_channel="control"):
+               policy=None, fragment_transform=None, output_channel="control",
+               complete_effect_place=None):
     """Compiled fixture + explicitly synthetic executable DTO; never Registry authority."""
     registration = _registration()
     # Fail immediately if a production path tries to execute the registered body.
@@ -56,6 +57,17 @@ def make_input(*, outcomes=("complete",), retry=False, occurrences=1, ordinary_r
     component["operations"][0]["outcomes"] = [
         {"name": name, "products": [{"port": outcome_ports[name]}]} for name in outcomes]
     document["terminal"]["outcome"] = outcomes[0]
+    if complete_effect_place is not None:
+        effect_key = "test/preflight-reset/v1"
+        registration.register_tool(effect_key, forbidden_executor,
+            identity={"implementation_id": "test.preflight_reset", "revision": "v1"},
+            contracts={"config_schema": CONFIG_SCHEMA_ID})
+        complete = next(o for o in component["operations"][0]["outcomes"]
+                        if o["name"] == "complete")
+        complete["effects"] = [{
+            "key": effect_key, "bindings": {}, "config": {},
+            "references": {"erase": {"kind": "place", "name": complete_effect_place}},
+        }]
 
     def lower(config, context):
         fragment = lower_operation(config, context)

@@ -4,6 +4,8 @@ English | [中文](README_ZH.md)
 
 [Repository home](../README.md) · [First-run tutorial](../docs/guides/getting-started.md) · [Documentation hub](../docs/index.md) · [Viewer guide](../docs/guides/viewer.md)
 
+For a benchmark result rather than a runnable example, see the [v0.1.1 admission timing](../CHANGELOG.md#v011-2026-12-06).
+
 ## Choose your first example
 
 New to RPNH? Complete [installation and a local run](../docs/guides/getting-started.md), then choose one example and follow its own README. Run source examples from the checkout root; installed wheels export only the named examples listed below.

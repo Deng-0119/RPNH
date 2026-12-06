@@ -68,3 +68,36 @@ def test_mismatched_predecessor_does_not_reuse_an_earlier_call():
     preflight_module_firing_set(structure, authority, occurrences=occurrences)
     with pytest.raises(MarkingStateError, match='differs from the adopted net/marking'):
         preflight_module_firing_set(structure, replace(authority, net_ref=ref('net_instance', 999)), occurrences=occurrences)
+
+
+def test_same_call_inscriptions_equal_stock_with_outcome_local_reset(monkeypatch):
+    from cpn.rpnh.petri_contracts import ResetArcDeclaration
+    from cpn.rpnh.runtime_net import RuntimeNet
+
+    def reset_request_only_on_complete(fragment):
+        return replace(fragment, reset_arcs=(
+            ResetArcDeclaration("request", "run", "erase", "complete"),))
+
+    net, authority, occurrences = preflight_fixture(
+        outcomes=("complete", "failure"), fragment_transform=reset_request_only_on_complete,
+        complete_effect_place="request")
+    transition, claims = occurrences[0]
+
+    def fresh_inscription(self, transition_id, outcome_id, colors):
+        return self.for_outcome(transition_id, outcome_id).for_claimed_inputs(
+            transition_id, colors)
+
+    before = net.__dict__.copy()
+    with monkeypatch.context() as change:
+        change.setattr(RuntimeNet, "_preflight_inscription", fresh_inscription)
+        original = preflight_module_firing(net, authority,
+            transition_id=transition, claimed_token_refs=claims)
+    actual = preflight_module_firing(net, authority,
+        transition_id=transition, claimed_token_refs=claims)
+    assert actual == original
+    rows = {outcome.outcome_id: next(row for row in outcome.places
+        if row.place == "step.request") for outcome in actual.outcomes}
+    assert rows["complete"].consumed_count == rows["failure"].consumed_count == 1
+    assert rows["complete"].potential_reset_count == 1
+    assert rows["failure"].potential_reset_count == 0
+    assert net.__dict__ == before and net._selected_outcomes == {}

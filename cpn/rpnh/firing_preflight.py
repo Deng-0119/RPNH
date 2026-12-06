@@ -332,9 +332,8 @@ def _preflight_module_firing(
 
     outcome_projections: list[PetriOutcomePreflight] = []
     for outcome in sorted(operation.outcomes, key=lambda item: item.name):
-        selected = structure.for_outcome(
-            transition_id, outcome.name).for_claimed_inputs(
-                transition_id, claimed_colours)
+        selected = structure._preflight_inscription(
+            transition_id, outcome.name, claimed_colours)
         returned = _returned_counts(
             selected, transition_id, consumed_states)
         produced = _produced_upper_bounds(

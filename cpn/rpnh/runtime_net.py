@@ -5,6 +5,7 @@ lowered again; operation configurations and conditional arc outcomes are data.
 """
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import asdict, dataclass
 from types import MappingProxyType
 from typing import Any, Mapping
@@ -152,10 +153,25 @@ class RuntimeNet:
         view._index_arcs()
         return view
 
+    def _preflight_inscription(self, transition_id, outcome_id, claimed_colors):
+        # Keep the original exact compiled-net check in for_outcome.
+        outcome = self.for_outcome(transition_id, outcome_id)
+        if type(self) is not RuntimeNet or type(outcome) is not RuntimeNet:
+            return outcome.for_claimed_inputs(transition_id, claimed_colors)
+        # Only this paired, same-call projection reuses the checked result.
+        # The public selector below retains its independent constructor check.
+        view = copy(outcome)
+        view._places = dict(outcome._places)
+        view._transitions = dict(outcome._transitions)
+        return outcome._project_claimed_inputs(view, transition_id, claimed_colors)
+
     def for_claimed_inputs(self, transition_id, claimed_colors):
         """Resolve exact typed input predicates, independently of products."""
-        from dataclasses import replace
         view = RuntimeNet(self.compiled, net_ref=self.registry_net_ref, resource_plan=self._resource_plan)
+        return self._project_claimed_inputs(view, transition_id, claimed_colors)
+
+    def _project_claimed_inputs(self, view, transition_id, claimed_colors):
+        from dataclasses import replace
         view._selected_outcomes = dict(self._selected_outcomes)
         view._reset_arcs = self._reset_arcs
         view._arcs = tuple(replace(a, output_predicates=())

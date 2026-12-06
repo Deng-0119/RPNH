@@ -88,3 +88,70 @@ test('ordinary v1 return-to-live preserves the existing polling choice',async()=
     h.api.install(live());h.document.getElementById('auto-refresh').checked=true;
     await h.api.returnToLive();assert.equal(h.document.getElementById('auto-refresh').checked,true);assert.ok(h.timers.size>0);
 });
+
+test('Earlier records works after leaving a fixed checkpoint, with exact continuation', async () => {
+    const paths = [];
+    const first = {...page(), end_reason:'initial_checkpoint', next_before:130};
+    const older = {...first, items:[{cursor:100,checkpoint_ref:ref('marking_checkpoint/v1','marking_checkpoint','marking_checkpoint_version',3)}], next_before:null};
+    const h = checkpointApp(async path=>{
+        paths.push(path);
+        if(path===checkpointPath(old)) return response(envelope(old));
+        if(path==='/api/v1/history') return response(first);
+        if(path==='/api/v1/history?before=130') return response(older);
+        if(path==='/api/v1/dashboard') return response(live());
+        throw Error('unexpected request '+path);
+    });
+    const earlier=h.document.getElementById('load-earlier');
+    h.api.install(live(),envelope());
+    h.api.history(first);
+    await h.api.render();
+    assert.equal(earlier.hidden,false);
+    await h.api.openPreviousNet();
+    assert.equal(earlier.hidden,true);
+    assert.equal(earlier.disabled,true);
+    await h.api.returnCheckpointCapture();
+    assert.equal(earlier.disabled,true);
+    await h.api.returnToLive();
+    assert.equal(h.api.state().nextBefore,130);
+    assert.equal(earlier.hidden,false);
+    assert.equal(earlier.disabled,false);
+    // This is the same delegate the actual browser click invokes.
+    await h.api.loadHistory(h.api.state().nextBefore);
+    assert.deepEqual(Array.from(h.api.state().timeline.items,i=>i.cursor),[100,130]);
+    assert.equal(earlier.hidden,true);
+    assert.equal(earlier.disabled,true);
+    assert.deepEqual(paths,[checkpointPath(old),'/api/v1/dashboard','/api/v1/history','/api/v1/history?before=130']);
+});
+
+test('stale first and older results cannot reopen pagination after fixed view and unavailable live history', async () => {
+    const delayedFirst=deferred(), delayedOlder=deferred(), paths=[];
+    const first={...page(),end_reason:'initial_checkpoint',next_before:130};
+    const older={...first,items:[{cursor:100,checkpoint_ref:ref('marking_checkpoint/v1','marking_checkpoint','marking_checkpoint_version',3)}],next_before:100};
+    let firstRequests=0;
+    const h=checkpointApp(async path=>{
+        paths.push(path);
+        if(path===checkpointPath(old)) return response(envelope(old));
+        if(path==='/api/v1/dashboard') return response(live());
+        if(path==='/api/v1/history') return firstRequests++===0 ? delayedFirst.promise : response({error:'unavailable'},404);
+        if(path==='/api/v1/history?before=130') return delayedOlder.promise;
+        throw Error('unexpected request '+path);
+    });
+    const earlier=h.document.getElementById('load-earlier');
+    h.api.install(live(),envelope());h.api.history(first);await h.api.render();
+    assert.equal(earlier.disabled,false);
+    const pendingFirst=h.api.loadHistory();
+    const pendingOlder=h.api.loadHistory(130);
+    await h.api.openPreviousNet();
+    assert.equal(earlier.hidden,true);assert.equal(earlier.disabled,true);
+    await h.api.returnCheckpointCapture();
+    assert.equal(earlier.hidden,true);assert.equal(earlier.disabled,true);
+    await h.api.returnToLive();
+    delayedOlder.resolve(response(older));
+    delayedFirst.resolve(response(first));
+    await Promise.all([pendingFirst,pendingOlder]);
+    assert.equal(h.api.state().frame.position.mode,'live');
+    assert.equal(h.api.state().timeline.items.length,0);
+    assert.equal(h.api.state().nextBefore,null);
+    assert.equal(earlier.hidden,true);assert.equal(earlier.disabled,true);
+    assert.deepEqual(paths,['/api/v1/history','/api/v1/history?before=130',checkpointPath(old),'/api/v1/dashboard','/api/v1/history']);
+});

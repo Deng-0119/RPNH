@@ -4,6 +4,8 @@
 
 [仓库首页](../README_ZH.md) · [入门教程](../docs/guides/getting-started_ZH.md) · [文档中心](../docs/index_ZH.md) · [Viewer 指南](../docs/guides/viewer_ZH.md)
 
+[v0.1.1 准入耗时记录](../CHANGELOG_ZH.md#v0112026-12-06)是性能测量结果，不是可运行案例。
+
 ## 选择第一个案例
 
 首次使用先完成[安装与本地运行](../docs/guides/getting-started_ZH.md)。按目标选择一项，再按案例自身的 README 执行；源码案例从 checkout 根目录运行，安装包只导出下方列出的命名案例。

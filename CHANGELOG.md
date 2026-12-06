@@ -10,6 +10,11 @@ metadata:
   status: maintained
 ---
 
+## v0.1.1 (2026-12-06)
+
+- **Faster workflow admission:** Reuse the graph view and preflight preparation within the same admission call to avoid duplicate work while preserving validation and rejection behavior.
+- **Measured scope:** In a local benchmark using the public [WfCommons Montage workflow topology](https://github.com/wfcommons/WfInstances/tree/main/pegasus/montage), one root-workflow admission on the same host took **18.4% less time** in baseline-first order and **11.4% less time** in candidate-first order, relative to the matching v0.1.0 baseline. This measures only the admission step; it does not establish an end-to-end workflow, API, or model speedup.
+
 ## v0.1.0 (2026-12-01)
 
 - **Fixed:** The Viewer can load earlier history after returning from a fixed checkpoint or retained view to live mode. The control hides when no earlier page remains. This was verified in Chromium on WSL2 on a retained project with the existing page-size limit set to 3. This is not a performance change.
