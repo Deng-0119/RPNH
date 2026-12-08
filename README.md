@@ -1,4 +1,4 @@
-> [RPNH v0.1.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) is the stable GitHub release. The pinned npm package [`rpnh-bootstrap@0.1.0`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0) passed anonymous first install on WSL2 x86_64 / Basic.
+> [RPNH v0.2.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.2.0) is available as a GitHub wheel. The pinned npm installer remains on v0.1.0.
 
 # RPNH Harness
 
@@ -17,7 +17,21 @@ resource versions, execution records and checkpoints.
 [Documentation](docs/index.md) ·
 [Repository map](docs/guides/repository-layout.md)
 
-## Quick start: install from npm
+## Quick start: install v0.2.0 from GitHub
+
+**v0.2.0 wheel.** [GitHub download](https://github.com/Deng-0119/RPNH/releases/download/v0.2.0/rpnh_harness-0.2.0-py3-none-any.whl). The clean-install path verified for this wheel is WSL2 Linux x86-64 with CPython 3.12.14. Use a new environment; do not overwrite a previous installation. With the wheel downloaded and `WHEELHOUSE` set to your local offline dependency directory:
+
+```sh
+uv venv --offline --python python3.12 .venv-rpnh-020
+uv pip install --offline --no-index --find-links "$WHEELHOUSE" --python .venv-rpnh-020/bin/python \
+  "./rpnh_harness-0.2.0-py3-none-any.whl[mcp,skills]"
+uv pip check --python .venv-rpnh-020/bin/python
+.venv-rpnh-020/bin/python -c 'from importlib.metadata import version; print(version("rpnh-harness"))'
+```
+
+Expect `0.2.0`. The optional `[mcp,skills]` installs dependencies, not a plugin selection or grant. Download via GitHub for this version. [`rpnh-bootstrap@0.1.0`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0) is a separate older npm installer; it does not install v0.2.0.
+
+## Older npm installer: v0.1.0
 
 For this verified **WSL2 Linux x86_64 / Basic** first install, use **Node.js 20+ with npm**, [uv](https://docs.astral.sh/uv/getting-started/installation/), and **persistent CPython 3.12.13 with `venv`** available as `python3`. In the **same WSL terminal** that will run npm, check that `command -v uv` finds the executable. If uv is already installed but not found, add its installation directory to this shell's `PATH` or open a new shell and check again before starting.
 

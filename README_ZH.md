@@ -1,4 +1,4 @@
-> [RPNH v0.1.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) 已在 GitHub 正式发行。[固定 npm 版本 `rpnh-bootstrap@0.1.0`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0) 已通过 WSL2 x86_64／Basic 的匿名首次安装验收。
+> [RPNH v0.2.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.2.0) 通过 GitHub wheel 提供；固定 npm 安装入口仍为 v0.1.0。
 
 # RPNH Harness
 
@@ -15,7 +15,21 @@ RPNH 是不绑定特定模型服务商的 Agent 执行框架，用于**构建、
 [文档导航](docs/index_ZH.md) ·
 [仓库目录图](docs/guides/repository-layout_ZH.md)
 
-## 快速开始：通过 npm 安装
+## 快速开始：通过 GitHub 安装 v0.2.0
+
+**v0.2.0 wheel。** [GitHub 下载](https://github.com/Deng-0119/RPNH/releases/download/v0.2.0/rpnh_harness-0.2.0-py3-none-any.whl)。这份 wheel 已在 WSL2 Linux x86-64、CPython 3.12.14 上验证干净安装。请使用新环境，不覆盖旧安装。下载到当前目录，将 `WHEELHOUSE` 设为本地离线依赖目录：
+
+```sh
+uv venv --offline --python python3.12 .venv-rpnh-020
+uv pip install --offline --no-index --find-links "$WHEELHOUSE" --python .venv-rpnh-020/bin/python \
+  "./rpnh_harness-0.2.0-py3-none-any.whl[mcp,skills]"
+uv pip check --python .venv-rpnh-020/bin/python
+.venv-rpnh-020/bin/python -c 'from importlib.metadata import version; print(version("rpnh-harness"))'
+```
+
+预期显示 `0.2.0`。可选 `[mcp,skills]` 只安装依赖，不选择插件或授权。本版通过 GitHub wheel 获取；[`rpnh-bootstrap@0.1.0`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0) 是独立旧版 npm 安装入口，不会安装 v0.2.0。
+
+## 旧版 npm 安装入口：v0.1.0
 
 已验证的首次安装范围是 **WSL2 Linux x86_64／Basic**。请准备 **Node.js 20+（含 npm）**、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和**持久 CPython 3.12.13（含 `venv`）**，让 `python3` 指向该解释器。先在**将运行 npm 的同一个 WSL 终端**执行 `command -v uv`。如果 uv 已安装却找不到，将其安装目录加入该终端的 `PATH`，或打开新终端后重新检查，再开始安装。
 
