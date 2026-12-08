@@ -458,6 +458,7 @@ class _BasicFrontendState:
     """Process-local focus; task execution remains independent/background."""
 
     selected_task_id: str | None = None
+    hooks: object | None = None
 
 
 def _selected_task_id(state: _BasicFrontendState) -> str:
@@ -474,6 +475,9 @@ def _run_task_action(
         _print_json(session.task_control.status(task_id))
     elif action == "result" and payload is None:
         _print_json(session.task_control.result(task_id))
+    elif action == "audit" and payload is None:
+        from cpn.rpnh.task_audit import terminal_evidence
+        _print_json(terminal_evidence(session.task_control, task_id))
     elif action == "net":
         options = shlex.split(payload or "")
         if not options:
@@ -534,12 +538,17 @@ def _task_command(
         print("""Commands:
   /tasks                       list child task objects
   /agent PROMPT                launch one independent single-agent task
+  /agent-profile FILE -- PROMPT
+                               launch one ordinary Worker using an explicit local TOML profile
   /workflow PROMPT             ask the main-session Designer to launch a graph workflow
   /switch ID | /switch main    change the CLI focus without stopping any task
   /current                     show the current CLI focus
   /frontend [NAME]              reopen this session in basic, codex, opencode or dsh
   /task ID status              inspect process and Registry projection
+  /task ID hooks MANIFEST [--idle]   attach project-selected settlement notices
+  /task ID hooks poll|wait SECONDS|off   read or detach the observer
   /task ID result              read the registered terminal result
+  /task ID audit               inspect its current terminal evidence without reading the result
   /task ID net                 show PetriNet summary
   /task ID net view [--show-resources] [--no-open]
   /task ID message TEXT        queue input for a single-agent task
@@ -577,6 +586,20 @@ def _task_command(
         if state is not None:
             state.selected_task_id = handle.task_id
             print(f"selected {handle.task_id}")
+        return True
+    if line == "/agent-profile" or line.startswith("/agent-profile "):
+        if state is None:
+            raise ValueError("agent profiles require the interactive Basic frontend")
+        from cpn.rpnh.independent_agent_profile import IndependentAgentProfile
+        selected, separator, prompt = line[len("/agent-profile"):].strip().partition(" -- ")
+        files = shlex.split(selected)
+        if not separator or len(files) != 1 or not prompt.strip():
+            raise ValueError("usage: /agent-profile FILE -- PROMPT")
+        profile = IndependentAgentProfile.load(Path(files[0]))
+        handle = session.launch(prompt.strip(), independent_profile=profile)
+        print(f"launched {handle.task_id} (independent profile {profile.name})")
+        state.selected_task_id = handle.task_id
+        print(f"selected {handle.task_id}")
         return True
     if line.startswith("/workflow "):
         prompt = line[len("/workflow "):].strip()
@@ -619,7 +642,18 @@ def _task_command(
         parts = line.split(maxsplit=3)
         if len(parts) < 3:
             raise ValueError(
-                "usage: /task ID {status|result|net|message|stop|checkpoints|resume|reopen}")
+                "usage: /task ID {status|result|net|message|stop|checkpoints|resume|reopen|hooks|audit}")
+        if parts[2] == "hooks":
+            if state is None:
+                raise ValueError("Hooks require the interactive Basic frontend")
+            from cpn.rpnh.basic_hooks import BasicHooks
+            if state.hooks is None:
+                state.hooks = BasicHooks()
+            try:
+                state.hooks.command(session, parts[1], None if len(parts) == 3 else parts[3])
+            except KeyboardInterrupt:
+                print("Hook wait interrupted")
+            return True
         _run_task_action(
             session, parts[1], parts[2],
             None if len(parts) == 3 else parts[3])
@@ -742,6 +776,7 @@ def _run_basic_frontend(
     lease = None
     terminal = None
     snapshot = None
+    frontend_state = None
     try:
         if args.resume is not None:
             descriptor = inspect_main_session_root(root)
@@ -796,7 +831,10 @@ def _run_basic_frontend(
         while True:
             try:
                 focus = frontend_state.selected_task_id or "main"
-                line = terminal.read_message(focus=focus, turn_state=turn_state)
+                hooks = frontend_state.hooks
+                line = terminal.read_message(
+                    focus=focus, turn_state=turn_state,
+                    idle_observer=hooks if hooks and hooks.idle_active else None)
             except EOFError:
                 print()
                 return 0
@@ -835,7 +873,7 @@ def _run_basic_frontend(
                 if literal:
                     line = line[1:]
                 working = (literal or not line.startswith("/") or line == "/resume"
-                           or line.startswith(("/agent ", "/workflow ")))
+                           or line.startswith(("/agent ", "/agent-profile ", "/workflow ")))
                 with terminal.working() if working else nullcontext():
                     if literal or not _task_command(session, line, frontend_state):
                         if not literal and line.startswith("/"):
@@ -853,6 +891,8 @@ def _run_basic_frontend(
                 print(f"error: {exc}", file=sys.stderr)
     finally:
         try:
+            if frontend_state is not None and frontend_state.hooks is not None:
+                frontend_state.hooks.close()
             if terminal is not None:
                 terminal.__exit__(None, None, None)
         finally:
@@ -861,32 +901,33 @@ def _run_basic_frontend(
 
 
 def main(argv: list[str] | None = None) -> int:
-    from cpn.update_context import reject_candidate_runtime
+    from cpn.rpnh_console import run_guarded
     arguments = list(sys.argv[1:] if argv is None else argv)
-    try:
-        reject_candidate_runtime()
-        # Management commands take their own EX lease before the ordinary
-        # runtime guard. Other software/configuration subcommands hold SH.
-        if arguments and arguments[0] in {
-                "frontend", "config", "net", "plugins", "package", "examples",
-                "init", "doctor", "origin"}:
-            from cpn.rpnh.update_install import lifecycle_lease
-            with lifecycle_lease():
-                return _main(arguments)
-        return _main(arguments)
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        print(f"rpnh: error: {exc}", file=sys.stderr)
-        return 2
+    return run_guarded(arguments, _dispatch)
 
+
+def _dispatch(arguments: list[str]) -> int:
+    # Management commands take their own EX lease before the ordinary
+    # runtime guard. Other software/configuration subcommands hold SH.
+    if arguments and arguments[0] in {
+            "frontend", "config", "net", "plugins", "package", "examples",
+            "init", "doctor", "origin"}:
+        from cpn.rpnh.update_install import lifecycle_lease
+        with lifecycle_lease():
+            return _main(arguments)
+    return _main(arguments)
 
 def _main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "schedule":
+        from cpn.rpnh.schedule_cli import main as schedule_main
+        return schedule_main(arguments[1:])
     if arguments and arguments[0] == "update":
         from cpn.rpnh.update_cli import main as update_main
         return update_main(arguments[1:])
     if arguments and arguments[0] == "help":
-        from cpn.rpnh.help_catalog import help_command
-        return help_command(arguments[1:])
+        from cpn.rpnh_console import offline_help
+        return offline_help(arguments)
     # The selected interpreter invokes only this fixed, installed HOST entry.
     # The stdin contract is data; it cannot select a module to import.
     if arguments and arguments[0] == "_environment-host":

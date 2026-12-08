@@ -6,7 +6,7 @@ SQLite live read-only WAL sidecars may change; canonical Registry facts do not.
 """
 from __future__ import annotations
 from dataclasses import asdict, dataclass, field
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -340,7 +340,7 @@ class _StartReadOwners:
             snapshot = item.snapshot
             same = lambda other: (snapshot.objects is other.objects
                 and snapshot.events is other.events and snapshot.source_id == other.source_id)
-            if any(same(captured) for _cut, captured in self.session._cuts.values()):
+            if any(same(captured) for _cut, captured in self.session._cuts.copy().values()):
                 continue
             if any(same(self.contexts[index].snapshot) for index in range(position)):
                 continue
@@ -512,7 +512,9 @@ class RegistryReadSession:
         source = self._sources.get(source_id)
         if source is not None:
             source.failure = code
-        self._cuts = {key: pair for key, pair in self._cuts.items() if pair[0].source_id != source_id}
+        for key, (cut, _) in self._cuts.copy().items():
+            if cut.source_id == source_id:
+                self._cuts.pop(key, None)
         # Page state can contain this source's sensitive fields; discard whole
         # cursor state. A subsequent explicit query may retain other sources.
         self._cursors.clear()
@@ -652,7 +654,7 @@ class RegistryReadSession:
             raise RegistryReadSessionError('NOT_DISCLOSED')
 
     def _retained_bytes(self):
-        total = sum(snapshot.budget_bytes for _cut, snapshot in self._cuts.values())
+        total = sum(snapshot.budget_bytes for _cut, snapshot in self._cuts.copy().values())
         queries, origins = {}, {}
         for token, (query, offset) in self._cursors.items():
             if query.kind == 'index':
@@ -666,6 +668,16 @@ class RegistryReadSession:
 
     def capture_cut(self, source_id, *, ordinal=None):
         return self._capture_cut(source_id, ordinal=ordinal)
+
+    @contextmanager
+    def _temporary_cut(self, source_id, *, ordinal=None):
+        # Only this scope owns its new cut. Existing grants, cursors and
+        # caller-held observations are not touched. Invalidation may win first.
+        cut = self.capture_cut(source_id, ordinal=ordinal)
+        try:
+            yield cut
+        finally:
+            self._cuts.pop(cut.cut_id, None)
 
     def _capture_cut(self, source_id, *, ordinal=None, _retained_extra=None, _capture_owner=None):
         if _capture_owner is None:

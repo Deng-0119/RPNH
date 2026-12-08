@@ -1,0 +1,35 @@
+{
+  "case": "grouped-bom-mini-v1",
+  "groups": [
+    {
+      "group": "A",
+      "rows": [
+        {
+          "part": "A-100",
+          "planned": 5,
+          "counted": 3
+        },
+        {
+          "part": "A-200",
+          "planned": 4,
+          "counted": 4
+        }
+      ]
+    },
+    {
+      "group": "B",
+      "rows": [
+        {
+          "part": "B-100",
+          "planned": 3,
+          "counted": 5
+        },
+        {
+          "part": "B-200",
+          "planned": 1,
+          "counted": 0
+        }
+      ]
+    }
+  ]
+}

@@ -29,6 +29,7 @@ Preflight product refs are None. Check records use firing_content_check/v2.
 from __future__ import annotations
 
 import json
+from typing import Literal, TypedDict
 from collections.abc import Mapping
 from types import MappingProxyType
 
@@ -187,7 +188,7 @@ class FiringContentEvidence:
             (object_type, self.acceptance_cut)).fetchall())
 
 
-def _load(evidence, invocation_ref, outcome=None):
+def _load(evidence, invocation_ref, outcome=None, *, preview=False):
     from .executable_net import load_compiled_net
     from .registry._operation import registration as registrations
     invocation = _plain(evidence.read_object(invocation_ref))
@@ -199,6 +200,8 @@ def _load(evidence, invocation_ref, outcome=None):
     compiled = load_compiled_net(json.loads(evidence.read_resource(compiled_ref)))
     transition = next(t for t in compiled.symbolic.transitions if t.name == firing["transition_id"])
     operation = next(o.declaration for o in compiled.operations if o.declaration.name == transition.operation)
+    if preview and not any(o.name == outcome for o in operation.outcomes):
+        raise _PreviewRejected()
     marker = operation.config.get("firing_content_contract")
     if marker is None:
         return None
@@ -284,8 +287,13 @@ def _load(evidence, invocation_ref, outcome=None):
     return snapshot, compiled, operation, marker, registration.resolve("tool", marker["checker_key"])
 
 
-def _check(evidence, invocation_ref, outcome, products, *, refs=None, check_content=True):
-    loaded = _load(evidence, invocation_ref, outcome)
+class _PreviewRejected(Exception):
+    """Only candidate-shape or callback rejection, never an authority failure."""
+
+
+def _check(evidence, invocation_ref, outcome, products, *, refs=None, check_content=True, preview=False):
+    loaded = (_load(evidence, invocation_ref, outcome, preview=True) if preview
+              else _load(evidence, invocation_ref, outcome))
     if loaded is None:
         return None
     snapshot, compiled, operation, marker, checker = loaded
@@ -294,16 +302,28 @@ def _check(evidence, invocation_ref, outcome, products, *, refs=None, check_cont
         _fail("undeclared selected outcome")
     ports = {p.name: p for p in compiled.ports}
     quantities = {p.port: p for p in selected.products}
+    if preview and not isinstance(products, Mapping):
+        raise _PreviewRejected()
     if set(products) != set(quantities) or any(q.minimum != 1 or q.maximum != 1 for q in quantities.values()):
+        if preview:
+            raise _PreviewRejected()
         _fail("MISSING_REQUIRED_PRODUCT: candidate must contain the exact singleton product bundle")
     bound = {}
     for name, payload in products.items():
         if not isinstance(payload, bytes):
+            if preview:
+                raise _PreviewRejected()
             _fail("candidate products must be bytes")
         try:
             schema = compiled.registrations["schema"][ports[name].schema]["schema"]
             Draft7Validator(schema).validate(json.loads(payload))
         except Exception as exc:
+            if preview and isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+                raise _PreviewRejected() from exc
+            if preview:
+                from jsonschema.exceptions import ValidationError
+                if isinstance(exc, ValidationError):
+                    raise _PreviewRejected() from exc
             raise FiringContentContractError("candidate schema rejected: " + name) from exc
         bound[name] = {"payload": payload,
                        "resource_ref": None if refs is None else refs[name], "schema_id": ports[name].schema}
@@ -314,7 +334,12 @@ def _check(evidence, invocation_ref, outcome, products, *, refs=None, check_cont
         _fail("contract product schema/port bundle differs")
     if not check_content:
         return snapshot
-    result = checker(snapshot=_freeze(snapshot), evidence=evidence)
+    try:
+        result = checker(snapshot=_freeze(snapshot), evidence=evidence)
+    except FiringContentContractError as exc:
+        if preview:
+            raise _PreviewRejected() from exc
+        raise
     if result is not None:
         _fail("UNTRUSTED_CHECK_EVIDENCE: trusted checker must return None, never a supplied verdict")
     return snapshot
@@ -342,6 +367,37 @@ def preflight_candidate(core, execution, *, products, selected_outcome_id):
     if snapshot is None:
         _fail("candidate API requires a bound operation")
     return _freeze(snapshot)
+
+
+class CandidatePreview(TypedDict):
+    status: Literal["accepted", "rejected", "not_applicable", "unavailable"]
+    preview_only: Literal[True]
+
+
+def preview_candidate(core, execution, *, products, selected_outcome_id) -> CandidatePreview:
+    """Only for the owning host’s live serialized operation handler.
+
+    No result is authority to seal, publish, succeed or grant a permission.
+    """
+    from .run import _operation_services
+    from .registry.operation_execution import verify_operation_execution
+    try:
+        kernel, repository, _ = _operation_services(core)
+        execution = verify_operation_execution(core, kernel, repository, execution)
+        invocation = _ref_payload(execution.operation.canonical.context.invocation_ref)
+        with core.event_store.connection_scope() as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            cut = db.execute("SELECT COALESCE(MAX(ordinal),0) FROM events").fetchone()[0]
+            snap = _check(FiringContentEvidence(core.event_store, db, cut), invocation,
+                          selected_outcome_id, products, preview=True)
+        status = "accepted" if snap is not None and "checker" in snap else "not_applicable"
+    except _PreviewRejected:
+        status = "rejected"
+    except Exception:
+        # Never export backend/checker exception text to this report.
+        status = "unavailable"
+    return {"status": status, "preview_only": True}
 
 
 def _checks(evidence, invocation_ref):

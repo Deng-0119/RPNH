@@ -349,6 +349,12 @@ class RunOwner:
             idempotency_key=command_id,
         )
 
+    def preview_candidate(self, execution, *, outcome_id, products):
+        """Preview a candidate only on this live Owner and exact Started operation."""
+        from .firing_content_contract import preview_candidate
+        return preview_candidate(self._core, execution, products=products,
+                                 selected_outcome_id=outcome_id)
+
     def products(self, execution, *, outcome_id, products, command_id):
         from .registry.operation_outputs import publish_operation_products
         kernel, repository = self.operation_repository()

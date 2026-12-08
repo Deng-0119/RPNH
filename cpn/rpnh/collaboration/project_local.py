@@ -277,7 +277,9 @@ class LocalProjectApplication:
                 # Reuse the official Viewer server and its loopback/origin/CSP
                 # boundary. The wrapper rechecks original owner permission on
                 # every Viewer data method; no mutation routes are installed.
-                server = _ProjectionHTTPServer(OwnerProjectViewer(endpoint), "127.0.0.1", 0, False)
+                server = _ProjectionHTTPServer(
+                    OwnerProjectViewer(endpoint), "127.0.0.1", 0, False,
+                    contribution_request_timeout_seconds=25.0)
                 self.viewer_servers[route] = server
                 Thread(target=server.serve_forever, daemon=True).start()
             return {"url": self.viewer_servers[route].origin + "/", "mode": "owner-only official read-only Viewer"}

@@ -121,6 +121,7 @@ class AgentTaskSpec:
     plugin_catalog_snapshot: Mapping[str, Any] | None = None
     managed_accounts: Mapping[str, Any] | None = None
     managed_account_provider: Mapping[str, Any] | None = None
+    selected_skill_text: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (self.aggregate_call_cap is not None
@@ -130,6 +131,14 @@ class AgentTaskSpec:
         if type(self.registered_execution_sources) is not tuple:
             raise TypeError('registered execution sources require immutable tuples')
         public = bool(self.registered_execution_sources)
+        if self.selected_skill_text is not None:
+            from .independent_agent_profile import MAX_SELECTED_SKILL_BYTES
+            if (not isinstance(self.selected_skill_text, str) or not self.selected_skill_text
+                    or len(self.selected_skill_text.encode("utf-8")) > MAX_SELECTED_SKILL_BYTES
+                    or self.workflow_graph is not None or public or self.managed_accounts is not None
+                    or self.managed_account_provider is not None or self.tool_program_policy is not None
+                    or len(self.stages) != 1 or self.stages[0].stage_id != "worker"):
+                raise ValueError("an explicit Skill requires one ordinary independent Worker")
         if public:
             if (type(self.registered_execution_sources) is not tuple
                     or len(self.registered_execution_sources) != 1
@@ -361,6 +370,11 @@ class AgentTaskSpec:
             self, *, document_root: Path | None = None,
     ) -> dict[str, Any]:
         from cpn.plugins.api import json_copy
+        if self.selected_skill_text is not None:
+            original = replace(self, selected_skill_text=None).as_worker_document(
+                document_root=document_root)
+            return {"schema_version": "rpnh/basic_skill_worker_spec/v1",
+                    "task": original, "selected_skill_text": self.selected_skill_text}
         if self.registered_execution_sources:
             if document_root is None:
                 raise ValueError('registered worker document requires final document root')
@@ -488,6 +502,17 @@ class AgentTaskSpec:
     def from_worker_document(
             cls, value: object, *, document_root: Path | None = None,
     ) -> "AgentTaskSpec":
+        if isinstance(value, Mapping) and value.get("schema_version") == "rpnh/basic_skill_worker_spec/v1":
+            if set(value) != {"schema_version", "task", "selected_skill_text"}:
+                raise ValueError("invalid selected Skill worker document")
+            task = value["task"]
+            text = value["selected_skill_text"]
+            if (not isinstance(task, Mapping)
+                    or task.get("schema_version") == "rpnh/basic_skill_worker_spec/v1"
+                    or not isinstance(text, str)):
+                raise ValueError("invalid selected Skill worker input")
+            return replace(cls.from_worker_document(task, document_root=document_root),
+                           selected_skill_text=text)
         if (isinstance(value, Mapping)
                 and value.get("schema_version") in {
                     "rpnh/agent_task_spec/v14", "rpnh/agent_task_spec/v15"}):
@@ -830,6 +855,7 @@ def build_agent_task_module(
         max_attempts_per_stage: int | None = 12,
         managed_tools: Mapping[str, Sequence[str]] | None = None,
         managed_tool_names: Mapping[str, Sequence[str]] | None = None,
+        selected_skill: bool = False,
 ) -> ModuleDeclaration:
     """Build one single-agent typed Petri task.
 
@@ -915,6 +941,16 @@ def build_agent_task_module(
                 },
             }],
         })
+    if selected_skill:
+        component, = components
+        operation, = component["operations"]
+        component["ports"].extend((
+            {"name": "skill", "direction": "input", "schema": TEXT_SCHEMA},
+            {"name": "interrupt_return_skill", "direction": "output", "schema": TEXT_SCHEMA},
+        ))
+        component["config"]["interrupt_returns"]["interrupt_return_skill"] = "skill"
+        operation["inputs"].append("skill")
+        operation["outputs"].append("interrupt_return_skill")
     links = [{
         "source": {"component": left.stage_id, "port": "result"},
         "target": {"component": right.stage_id, "port": "request"},
@@ -928,6 +964,7 @@ def build_agent_task_module(
         "links": links,
         "entry": {
             "request": {"component": stages[0].stage_id, "port": "request"},
+            **({"skill": {"component": stages[0].stage_id, "port": "skill"}} if selected_skill else {}),
         },
         "exit": {
             "result": {"component": last.stage_id, "port": "result"},
@@ -1172,7 +1209,8 @@ def _execute_agent_task(
         module = build_agent_task_module(
             spec.stages, max_attempts_per_stage=spec.max_attempts_per_stage,
             managed_tools=managed_registration_keys,
-            managed_tool_names=managed_visible_names)
+            managed_tool_names=managed_visible_names,
+            selected_skill=spec.selected_skill_text is not None)
     else:
         schemas, _types = optional_agent_loop_schema_data()
         module = build_agent_workflow_module(
@@ -1205,6 +1243,10 @@ def _execute_agent_task(
     request = OwnerInput(
         TEXT_SCHEMA, canonical_json(spec.prompt), "RPNH agent task request")
     entry_inputs = {"request": request}
+    if spec.selected_skill_text is not None:
+        from .material_types import encode_agent_text
+        entry_inputs["skill"] = OwnerInput(TEXT_SCHEMA, encode_agent_text(spec.selected_skill_text),
+                                          "Explicit independent Agent Skill / SKILL.md")
     if account_plan is not None:
         from cpn.plugins.account_bindings import PUBLISHER, account_binding_input
         entry_inputs[PUBLISHER] = account_binding_input(account_plan)

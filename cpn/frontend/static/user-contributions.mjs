@@ -113,8 +113,8 @@ const errorLabels = {unsupported: '此入口未配置受信任的 HOST 贡献读
     failed: '贡献记录暂不可读；来源仍未知。'};
 
 export function installContributionsPanel(target, {request, getFrame, onOpen = () => {}, onClose = () => {},
-    onChange = () => {}, onFocus = () => {}, translate = tr, events = globalThis.window} = {}) {
-    const state = {open: false, value: null, loading: false, error: null, actor: null, selected: null, limit: 80};
+    onChange = () => {}, canFollow = () => false, onFollow = () => {}, onFollowAccessLost = () => {}, onFocus = () => {}, translate = tr, events = globalThis.window} = {}) {
+    const state = {open: false, follow: false, value: null, loading: false, error: null, actor: null, selected: null, limit: 80};
     let generation = 0, controller = null, bound = null, overlay = null, sourceAnchor = null;
     const el = (tag, text, className) => {const node = target.ownerDocument.createElement(tag);
         if (text != null) node.textContent = String(text); if (className) node.className = className; return node;};
@@ -164,6 +164,15 @@ export function installContributionsPanel(target, {request, getFrame, onOpen = (
             el('p', translate('配色表示提议记录；采用、审阅和执行分别列示。同一元素可影响多个节点，不算多份独立贡献。'), 'muted'));
         const refresh = button(translate('重新读取贡献'), load, 'refresh'); refresh.disabled = state.loading;
         target.append(refresh);
+        if (canFollow() && contributionScope(getFrame())) {
+            const follow = button(translate('跟随实时贡献'), () => {
+                state.follow = !state.follow;
+                onFollow(state.follow);
+                changed();
+            }, 'follow');
+            follow.setAttribute('aria-pressed', String(state.follow));
+            target.append(follow);
+        }
         if (state.loading) {const status = el('p', translate('正在读取精确贡献记录…')); status.setAttribute('role', 'status'); target.append(status);}
         if (state.error) {const status = el('p', translate(errorLabels[state.error])); status.setAttribute('role', 'status'); target.append(status);}
         const value = state.value; if (!value) return;
@@ -214,15 +223,36 @@ export function installContributionsPanel(target, {request, getFrame, onOpen = (
     }
     function close(resume = true) {
         const wasOpen = state.open; ++generation; controller?.abort(); controller = null; bound = null; overlay = null; sourceAnchor = null;
-        Object.assign(state, {open: false, value: null, loading: false, error: null, actor: null, selected: null, limit: 80});
+        Object.assign(state, {open: false, follow: false, value: null, loading: false, error: null, actor: null, selected: null, limit: 80});
         draw(); if (wasOpen) {onChange(); onClose(resume);}
+    }
+    function clearForFollow() {
+        ++generation; controller?.abort(); controller = null;
+        state.value = null; state.error = null; state.actor = null;
+        state.selected = null; state.loading = true;
+        changed();
+    }
+    function failFollow() {
+        if(!state.open || !state.follow) return;
+        state.loading = false; state.error = 'failed';
+        changed();
+    }
+    function revokeAccess({retainScopeAnchor = false} = {}) {
+        if(!state.open) return;
+        const wasFollowing = state.follow;
+        ++generation; controller?.abort(); controller = null; overlay = null;
+        if (!retainScopeAnchor) { bound = null; sourceAnchor = null; }
+        Object.assign(state, {follow: false, value: null, loading: false, error: 'access_changed', actor: null, selected: null});
+        changed();
+        // Disarming is not a user toggle: do not fetch the now-denied scope again.
+        if (wasFollowing) onFollowAccessLost();
     }
     async function load() {
         if (!state.open) return;
         const frame = getFrame(), scope = contributionScope(frame);
         ++generation; controller?.abort(); const ticket = generation;
         state.value = null; state.error = null; state.actor = null; state.loading = true;
-        if(bound!==scope)sourceAnchor=null;
+        if(bound!==scope && !state.follow)sourceAnchor=null;
         bound = scope; controller = new AbortController(); changed();
         const accepted = () => state.open && ticket === generation && bound === contributionScope(getFrame());
         try {
@@ -230,14 +260,15 @@ export function installContributionsPanel(target, {request, getFrame, onOpen = (
             const selector = selectorForFrame(frame), raw = await request(contributionPath(selector), controller.signal);
             if (!accepted()) return;
             if (raw?.source?.task_id !== frame.source.task_id || (sourceAnchor && !same(raw?.source,sourceAnchor))) {
-                const error = new Error('access changed'); error.status = 403; throw error;
+                revokeAccess({retainScopeAnchor: true}); return;
             }
             state.value = normalizeContributions(raw, selector, frame);
             sourceAnchor = structuredClone(state.value.source);
         } catch (error) {
             if (!accepted() || error.name === 'AbortError') return;
+            if (error.status === 403) {revokeAccess(); return;}
             state.value = null;
-            state.error = error.status === 403 ? 'access_changed' : error.status === 409 ? 'stale'
+            state.error = error.status === 409 ? 'stale'
                 : [404, 501].includes(error.status) ? 'unsupported' : error.status === 413 ? 'limit' : error.status === 400 ? 'invalid' : 'failed';
         } finally {if (accepted()) {state.loading = false; changed();}}
     }
@@ -246,7 +277,7 @@ export function installContributionsPanel(target, {request, getFrame, onOpen = (
     }
     const pagehide = () => close(false); events?.addEventListener('pagehide', pagehide); events?.addEventListener('popstate', () => close());
     draw();
-    return {state, open, close, load, refreshLanguage: draw, overlay: () => overlay,
+    return {state, open, close, load, clearForFollow, failFollow, revokeAccess, refreshLanguage: draw, overlay: () => overlay,
         selected(id) {if (id !== state.selected) {state.selected = id; if (state.open) draw();}},
         checkFrame() {if (state.open && bound !== contributionScope(getFrame())) close();}};
 }

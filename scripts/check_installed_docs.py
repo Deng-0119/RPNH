@@ -16,13 +16,14 @@ def reject_runtime_effects(event, args):
         raise RuntimeError("Installed documentation smoke forbids runtime effects: " + event)
 sys.addaudithook(reject_runtime_effects)
 '''
-PROVENANCE = '''import importlib.metadata as md, json
+PROVENANCE = '''import importlib.metadata as md, json, sys
 from pathlib import Path
 import cpn
 package = Path(cpn.__file__).resolve().parent
 dist = md.distribution("rpnh-harness")
 assert Path(dist.locate_file("cpn/__init__.py")).resolve() == Path(cpn.__file__).resolve()
-assert any(ep.name == "rpnh" and ep.value == "cpn.rpnh_cli:main" for ep in dist.entry_points)
+assert any(ep.group == "console_scripts" and ep.name == "rpnh" and ep.value == sys.argv[1]
+           for ep in dist.entry_points), "Unexpected installed rpnh console entry point"
 required = ["config/provider_models.json", "schemas/rpnh/module_declaration.v1.schema.json",
             "schemas/rpnh/share_package.v2.schema.json",
             "schemas/rpnh/package_preview.v2.schema.json",
@@ -61,6 +62,10 @@ def main() -> int:
     parser.add_argument('--source-root', type=Path, required=True)
     parser.add_argument('--expected-version',
                         help='require this exact installed distribution identity')
+    parser.add_argument('--expected-entry-point',
+                        choices=('cpn.rpnh_cli:main', 'cpn.rpnh_console:main'),
+                        default='cpn.rpnh_cli:main',
+                        help='require the exact console target for this candidate (default: historical target)')
     args = parser.parse_args()
     # Do not resolve the venv interpreter symlink to its base interpreter.
     python = args.python.absolute()
@@ -82,7 +87,7 @@ def main() -> int:
             return subprocess.run(command, cwd=work, env=env, text=True,
                                   capture_output=True, timeout=30)
         try:
-            result = run([str(python), '-c', PROVENANCE])
+            result = run([str(python), '-c', PROVENANCE, args.expected_entry_point])
             if result.returncode:
                 print('BLOCKED: installed RPNH distribution/resources could not be verified')
                 print(result.stderr)

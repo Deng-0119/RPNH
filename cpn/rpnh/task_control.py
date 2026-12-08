@@ -374,11 +374,26 @@ class TaskControl:
 
     def _write_spec(self, handle: TaskHandle) -> Path:
         spec_path = self.root / "specs" / f"{handle.task_id}.json"
-        spec_path.write_text(
-            json.dumps(handle.spec.as_worker_document(
-                document_root=spec_path.parent), ensure_ascii=False,
-                indent=2) + "\n",
-            encoding="utf-8")
+        content = json.dumps(handle.spec.as_worker_document(
+            document_root=spec_path.parent), ensure_ascii=False, indent=2) + "\n"
+        if handle.spec.selected_skill_text is None:
+            spec_path.write_text(content, encoding="utf-8")
+        else:
+            # The existing private launch spec is the exact-byte Worker
+            # handoff. Keep its selected body outside public task projections,
+            # and never expose it in a world-readable temporary file.
+            from tempfile import NamedTemporaryFile
+            pending = None
+            try:
+                with NamedTemporaryFile(mode="w", encoding="utf-8",
+                        prefix=".selected-skill-", dir=spec_path.parent,
+                        delete=False) as stream:
+                    pending = Path(stream.name)
+                    stream.write(content)
+                os.replace(pending, spec_path)
+            finally:
+                if pending is not None:
+                    pending.unlink(missing_ok=True)
         handle.spec_observation = _task_file_observation(spec_path)
         return spec_path
 

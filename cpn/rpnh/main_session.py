@@ -923,10 +923,16 @@ class MainSession:
     def launch(
             self, prompt: str, stages: tuple[AgentStage, ...] = (), *,
             workflow_graph: AgentWorkflowGraph | None = None,
+            independent_profile=None,
     ) -> TaskHandle:
         self._assert_owner_lease()
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("independent task prompt must be nonempty text")
+        if independent_profile is not None:
+            from .independent_agent_profile import IndependentAgentProfile
+            if not isinstance(independent_profile, IndependentAgentProfile) or stages or workflow_graph is not None:
+                raise ValueError("one independent profile cannot share a workflow or explicit stages")
+            stages = (independent_profile.stage,)
         self.activate_for_execution()
         run_dir = self._main_thread.child_path_root / "tasks" / "runs" / (
             "child-" + uuid4().hex[:12])
@@ -935,12 +941,15 @@ class MainSession:
         settings, _ = self._plugin_settings(
             {"user_input": self._selected_task_capabilities(selection)},
             scope="child_task")
+        if independent_profile is not None:
+            settings = independent_profile.narrow_settings(settings)
         runtime = selection.runtime_policy
         handle = self.task_control.start(AgentTaskSpec(
             **settings,
             run_dir=run_dir,
             prompt=prompt,
             stages=stages,
+            selected_skill_text=None if independent_profile is None else independent_profile.skill_text,
             execution_config_path=self.execution_config_path,
             workflow_graph=workflow_graph,
             max_attempts_per_stage=runtime.max_turns_per_node,

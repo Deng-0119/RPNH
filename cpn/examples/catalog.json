@@ -471,6 +471,50 @@
         "源码 checkout、兼容的 RPNH 安装及支持的本地进程/IPC 权限。",
         "受控 source 主体修改历史十工具电费网；这不是 Agent 任务网或生产计费服务。"
       ]
+    },
+    {
+      "id": "large_team_grouped_bom_mini",
+      "title": "Grouped BOM with real child tasks and exact-version review",
+      "title_zh": "真实子任务与精确版本复核的分组物料清单",
+      "exportable": true,
+      "execution_boundary": "deterministic local adapter; real local task/Registry processes, no external model/provider or credentials",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/large_team_handoff",
+      "paths": [
+        "examples/large_team_handoff/README.md",
+        "examples/large_team_handoff/README_ZH.md",
+        "examples/large_team_handoff/input.json",
+        "examples/large_team_handoff/expected.json",
+        "examples/large_team_handoff/qa_cases.json",
+        "examples/large_team_handoff/business.py",
+        "examples/large_team_handoff/generate_input.py",
+        "examples/large_team_handoff/verify_result.py",
+        "examples/large_team_handoff/verify_qa.py",
+        "examples/large_team_handoff/run.py",
+        "examples/large_team_handoff/runtime_support.py",
+        "examples/large_team_handoff/verify_native.py",
+        "examples/large_team_handoff/RESULTS.md",
+        "examples/large_team_handoff/RESULTS_ZH.md"
+      ],
+      "prerequisites": [
+        "Python 3.11+ and rpnh-harness installed in the same environment.",
+        "Linux/POSIX with supported local process/IPC permissions; export and offline calculation do not start work.",
+        "Use a fresh root for a new run; resume the same root to retain completed tasks."
+      ],
+      "prerequisites_zh": [
+        "Python 3.11+，且同一环境已安装 rpnh-harness。",
+        "Linux/POSIX 及支持的本地进程/IPC 权限；导出和离线计算不会启动任务。",
+        "新运行选择未存在的根目录；续接沿用原根目录保留已完成任务。"
+      ],
+      "modify": [
+        "examples/large_team_handoff/input.json",
+        "examples/large_team_handoff/generate_input.py"
+      ],
+      "commands": [
+        "python -B examples/large_team_handoff/verify_result.py --input examples/large_team_handoff/input.json --compute",
+        "python -B examples/large_team_handoff/verify_qa.py"
+      ],
+      "guide": "examples/large_team_handoff/README.md",
+      "export_command": "rpnh examples export --example large_team_grouped_bom_mini --output /absolute/absent/bom-example"
     }
   ]
 }

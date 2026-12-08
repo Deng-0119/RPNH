@@ -7,7 +7,7 @@ import { installWorksetPanel } from './worksets.mjs';
 import { selectorForFrame, checkpointPath, normalizeCheckpointView, tokenResourceRequest, tokenResourcePath, normalizeTokenResourceMetadata } from './checkpoint-view.mjs';
 import { t as tr, messageError, getLanguage, setLanguage, applyLanguage } from './i18n.mjs';
 import { head, referenceText, searchText, firingSummary, stable } from './model.mjs';
-import { normalizeFrame, scope, nodePresentation, displayGraph, visibleSelection, TimelineState, isAdjacent } from './dashboard-model.mjs';
+import { DASHBOARD, normalizeFrame, scope, nodePresentation, displayGraph, visibleSelection, TimelineState, isAdjacent } from './dashboard-model.mjs';
 import { LayoutCache } from './layout.mjs';
 import { createReadRequest, diagnosticTopic, BoundedLayoutEngine } from './viewer-runtime.mjs';
 import { NetRenderer } from './renderer.mjs';
@@ -49,7 +49,7 @@ function helpContext() {
 function zoomGuidance() {$('zoom-guidance').hidden=mode==='list' || !renderer || renderer.viewport().scale>=.2;}
 function refreshStatus() {
     $('refresh-status').textContent=document.hidden || pageSuspended ? tr('页面隐藏：自动刷新与回放已暂停')
-        : (comparisonOnly || contributionPanel.state.open || managedTools.state.open || executionNets.state.open || crossComparison.state.open || comparisonPanel.state.open || activity.paused || checkpointView || retainedCapture || checkpointBusy) ? tr('自动刷新暂停：正在查看固定观察')
+        : (comparisonOnly || (contributionPanel.state.open && !contributionPanel.state.follow) || managedTools.state.open || executionNets.state.open || crossComparison.state.open || comparisonPanel.state.open || activity.paused || checkpointView || retainedCapture || checkpointBusy) ? tr('自动刷新暂停：正在查看固定观察')
         : !$('auto-refresh').checked ? tr('自动刷新已暂停；本地服务仍可能监听')
         : tr('自动刷新：{0} 秒', Math.min(30000,2500*2**refreshFailures)/1000);
 }
@@ -88,6 +88,12 @@ const contributionPanel = installContributionsPanel($('user-contributions-panel'
         cancelActivity();cancelTokenResource();managedTools.close(false);executionNets.close(false);mode='petri';render();
         $('user-contributions').setAttribute('aria-pressed','true');
     },
+    canFollow: () => frame?.position.mode === 'live' && timeline.mode === 'live',
+    onFollow: active => {
+        if (!active) {timeline.begin();controller?.abort();contributionPanel.load();}
+        schedule();
+    },
+    onFollowAccessLost: schedule,
     onClose:resume=>{$('user-contributions').setAttribute('aria-pressed','false');if(resume)schedule();},
     onChange:()=>{if(renderer&&graph){decorate();summary();timeControls();}},
     onFocus:async id=>{
@@ -305,8 +311,8 @@ function summary() {
     $('source-badge').textContent = frame.net.source.mode === 'initial_configured' ? tr("初始声明") : frame.position.mode === 'history' ? tr("历史检查点") : tr("当前状态");
     if (retainedCapture) $('source-badge').textContent = tr('暂停 · 保留捕获');
     if(activity.paused || managedTools.state.open || executionNets.state.open) $('source-badge').textContent=tr('暂停 · 保留当前观察');
-    if(contributionPanel.state.open) $('source-badge').textContent=tr('暂停 · 贡献观察');
-    $('source-badge').dataset.mode = contributionPanel.state.open ? 'contribution_retained' : executionNets.state.open ? 'execution_retained' : managedTools.state.open ? 'managed_retained' : activity.paused ? 'activity_retained' : retainedCapture ? 'retained' : frame.position.mode;
+    if(contributionPanel.state.open && !contributionPanel.state.follow) $('source-badge').textContent=tr('暂停 · 贡献观察');
+    $('source-badge').dataset.mode = (contributionPanel.state.open && !contributionPanel.state.follow) ? 'contribution_retained' : executionNets.state.open ? 'execution_retained' : managedTools.state.open ? 'managed_retained' : activity.paused ? 'activity_retained' : retainedCapture ? 'retained' : frame.position.mode;
     $('checkpoint').textContent = `#${frame.source.verified_head_ordinal ?? '?'} · ${referenceText(frame.net.marking?.checkpoint_ref)}`;
     $('mode-caption').textContent = mode === 'overview' ? tr('智能体概览 · 仅显示 Agent → Agent 后继关系') : mode === 'petri' ? tr("PetriNet · 完整库所、转换与弧") : mode === 'list' ? tr("执行列表 · 一行对应一次真实执行") : tr("流程视图 · 左 → 右{0}", graph.folded.length ? tr(" · {0} 个单一交接可在详情展开", graph.folded.length) : '');
     for (const m of ['overview', 'flow', 'petri', 'list'])
@@ -314,7 +320,7 @@ function summary() {
     if (frame.presentation?.warning)
         notice(() => presentationWarning(frame));
 }
-async function render(previous = null, ticket = timeline.serial, candidate = frame) {
+async function render(previous = null, ticket = timeline.serial, candidate = frame, {commitObservation = null, followContributions = false} = {}) {
     const selectedMode=mode;
     // Controls request a mode; readers keep using the last committed geometry
     // while its replacement is pending. A newer render invalidates this ticket.
@@ -359,9 +365,10 @@ async function render(previous = null, ticket = timeline.serial, candidate = fra
         const relation = graph.edges.find(e => e.id === selection.id);
         if (relation) selection = {kind:'edge', id:relation.witness_arc_ids?.[0] ?? relation.source_ids[0]};
     }
-    if (frame && frame!==candidate) {contributionPanel.close(false);comparisonPanel.close();crossComparison.close();cancelActivity();cancelTokenResource();managedTools.close(false);executionNets.close(false);}
+    if (frame && frame!==candidate) {if(!followContributions || !contributionPanel.state.follow)contributionPanel.close(false);comparisonPanel.close();crossComparison.close();cancelActivity();cancelTokenResource();managedTools.close(false);executionNets.close(false);}
     frame = candidate;
-    contributionPanel.checkFrame();
+    commitObservation?.();
+    if(!followContributions)contributionPanel.checkFrame();
     if (resolved) {
         firingTarget = resolved.target;
         selection = firingTarget ? { kind: 'node', id: firingTarget.transition_id } : null;
@@ -449,8 +456,8 @@ function timeControls() {
         $('refresh').title = '';
     }
     if(contributionPanel.state.open) {
-        $('auto-refresh').disabled=true;$('play').disabled=true;
-        $('timeline-scope').textContent=tr('保留当前主图观察；贡献证据绑定精确检查点');
+        $('auto-refresh').disabled=!contributionPanel.state.follow;$('play').disabled=true;
+        $('timeline-scope').textContent=tr(contributionPanel.state.follow ? '跟随实时主图；每次重新读取精确贡献' : '保留当前主图观察；贡献证据绑定精确检查点');
         $('back-live').setAttribute('aria-pressed','false');
     }
     if(activity.paused || managedTools.state.open || executionNets.state.open) {
@@ -493,17 +500,20 @@ async function loadHistory(before = null) {
         }
     }
 }
-function schedule() { clearTimeout(timer);refreshStatus(); if (!document.hidden && !pageSuspended && !comparisonOnly && !contributionPanel.state.open && !crossComparison.state.open && !comparisonPanel.state.open && !activity.paused && !managedTools.state.open && !executionNets.state.open && !checkpointView && !retainedCapture && !checkpointBusy && $('auto-refresh').checked)
+function schedule() { clearTimeout(timer);refreshStatus(); if (!document.hidden && !pageSuspended && !comparisonOnly && (!contributionPanel.state.open || contributionPanel.state.follow) && !crossComparison.state.open && !comparisonPanel.state.open && !activity.paused && !managedTools.state.open && !executionNets.state.open && !checkpointView && !retainedCapture && !checkpointBusy && $('auto-refresh').checked)
     timer = setTimeout(async () => { if(document.hidden || pageSuspended)return; if (timeline.mode === 'live')
-        await loadFrame(null);
+        await loadFrame(null, {followContributions: contributionPanel.state.follow});
     else {
         await loadHistory();
         schedule();
     } }, Math.min(30000,2500*2**refreshFailures)); }
-async function loadFrame(cursor) {
-    if (checkpointView || retainedCapture || checkpointBusy) return;
-    contributionPanel.close(false);comparisonPanel.close();crossComparison.close();
-    ++probeSerial; checkpointProbe = null;
+async function loadFrame(cursor, {returning = false, followContributions = false} = {}) {
+    if (!returning && (checkpointView || retainedCapture || checkpointBusy)) return;
+    const strictLive = returning || followContributions;
+    if(followContributions && contributionPanel.state.follow) contributionPanel.clearForFollow();
+    else contributionPanel.close(false);
+    comparisonPanel.close();crossComparison.close();
+    ++probeSerial; if (!returning) checkpointProbe = null;
     cancelActivity();cancelTokenResource();managedTools.close(false);executionNets.close(false);
     detail();
     if(frame && graph){summary();timeControls();}
@@ -513,25 +523,37 @@ async function loadFrame(cursor) {
     setHealth(() => cursor == null ? tr("读取当前状态…") : tr("读取历史检查点…"));
     try {
         let value;
-        if (hasDashboard) {
+        if (hasDashboard || strictLive) {
             try {
                 value = await request('/api/v1/dashboard' + (cursor != null ? `?cursor=${cursor}` : ''), controller.signal);
             }
             catch (error) {
-                if (cursor == null && (error.status === 404 || error.status === 501))
+                if (!strictLive && cursor == null && (error.status === 404 || error.status === 501))
                     hasDashboard = false;
                 else
                     throw error;
             }
         }
-        if (!hasDashboard) {
+        if (!hasDashboard && !strictLive) {
             if (cursor != null)
                 throw messageError("旧 provider 不提供历史");
             value = await request('/api/v1/net', controller.signal);
         }
-        const data = normalizeFrame(value);
         if (!timeline.accepts(ticket))
             return;
+        if (cursor == null && value == null)
+            throw messageError('当前没有可用的实时观察');
+        if (strictLive && value?.schema_version !== DASHBOARD)
+            throw messageError('实时读取没有返回正式看板；未切换位置');
+        const data = normalizeFrame(value);
+        if (cursor == null && data.position.mode !== 'live')
+            throw messageError('实时读取返回了历史观察；没有切换位置');
+        if (strictLive && (!frame || data.source.run_dir !== frame.source.run_dir
+                || (data.source.task_id ?? null) !== (frame.source.task_id ?? null)
+                || (data.net.source.task_id != null && data.source.task_id !== data.net.source.task_id)))
+            throw messageError('运行绑定发生变化，未切换到其他任务');
+        if (strictLive && head(data.net) < Math.max(head(frame.net), latestHead ?? 0))
+            throw messageError('收到较旧的状态，保留最后完整画面');
         if (cursor != null && (data.position.cursor !== cursor || data.position.mode !== 'history'))
             throw messageError("返回的历史位置不匹配");
         if (frame && scope(data) === scope(frame) && cursor == null && timeline.mode === 'live' && head(data.net) < head(frame.net))
@@ -542,12 +564,27 @@ async function loadFrame(cursor) {
         if (previous && previous.source.task_id != null && data.source.task_id !== previous.source.task_id)
             throw messageError("任务身份发生变化，未替换当前画面");
         notice(null);
-        if (!await render(previous, ticket, data))
+        const commitObservation = returning ? () => {
+            if (checkpointView || retainedCapture || checkpointReturns.length) {
+                timeline.resetHistory(); historySupported = false; nextBefore = null;
+            }
+            checkpointBusy = false; checkpointView = null; checkpointProbe = null;
+            retainedCapture = false; checkpointReturns.length = 0;
+            timeline.mode = 'live'; timeline.cursor = null;
+        } : null;
+        if (!await render(previous, ticket, data, {commitObservation, followContributions})) {
+            if(followContributions && timeline.accepts(ticket)) contributionPanel.failFollow();
+            return;
+        }
+        if(followContributions && contributionPanel.state.follow) await contributionPanel.load();
+        if (!timeline.accepts(ticket))
             return;
         latestHead = Math.max(latestHead ?? 0, data.position.latest_head ?? 0);
         timeControls();
-        if (!timeline.accepts(ticket))
+        if (followContributions && contributionPanel.state.error === 'access_changed') {
+            setHealth(() => tr('读取失败 · 状态可能已过期'), 'stale');
             return;
+        }
         refreshFailures=0;if(['viewer / current observation','viewer / ELK layout'].includes(window.rpnhViewerDiagnostic?.component))window.rpnhViewerDiagnostic=null;window.rpnhViewerHelp?.update();
         const observedAt = new Date();
         setHealth(() => tr("{0} · {1} · 布局 {2} 次", cursor == null ? tr("实时观察") : tr("历史查看"), observedAt.toLocaleTimeString(getLanguage()), layouts.runs), 'ok');
@@ -559,9 +596,15 @@ async function loadFrame(cursor) {
     catch (error) {
         if (!timeline.accepts(ticket) || error.name === 'AbortError')
             return;
+        if(strictLive && error.status === 403) contributionPanel.revokeAccess();
+        else if(followContributions) contributionPanel.failFollow();
         refreshFailures=Math.min(4,refreshFailures+1);reportProblem(error);
-        notice(() => `${frame ? tr("保留最后完整画面") : tr("尚无可用画面")}：${error.message}`);
+        notice(() => returning && frame
+            ? tr(error.status === 403 ? '实时读取未获当前权限；原固定观察未刷新' : '返回实时失败；仍停留在原固定观察')
+                + '：' + error.message
+            : `${frame ? tr("保留最后完整画面") : tr("尚无可用画面")}：${error.message}`);
         setHealth(() => tr("读取失败 · 状态可能已过期"), 'stale');
+        if (returning && frame) timeControls();
         if (!frame) {
             emptyFailure=error;
             $('canvas-empty').querySelector('h2').textContent = tr("无法读取这次运行");
@@ -681,12 +724,14 @@ async function returnCheckpointCapture() {
     }
 }
 function returnToLive() {
-    if (!checkpointView && !retainedCapture && !checkpointBusy && checkpointReturns.length === 0) {
-        stop(); timeline.live(); return loadFrame(null);
+    const returning = Boolean(frame && (timeline.mode === 'history' || checkpointView || retainedCapture
+        || checkpointBusy || checkpointReturns.length));
+    stop(); clearTimeout(timer);
+    if (returning) {
+        // Preserve the original captured view and timeline until a live frame renders.
+        ++historySerial; historyController?.abort(); checkpointBusy = false;
     }
-    pauseCheckpointNavigation(); checkpointBusy = false; checkpointView = null; checkpointProbe = null;
-    retainedCapture = false; checkpointReturns.length = 0; timeline.resetHistory();
-    historySupported = false; nextBefore = null; timeline.live(); timeControls(); return loadFrame(null);
+    return loadFrame(null, {returning, followContributions: !returning && contributionPanel.state.follow});
 }
 
 function presentationWarning(value){
@@ -775,7 +820,7 @@ async function start() {
     $('zoom-out').onclick = () => renderer.zoom(.8);
     $('reset').onclick = () => { cancelActivity(true);cancelTokenResource();managedTools.close(false);executionNets.close(false); selection = null; firingTarget = null; $('search').value = ''; decorate(); detail(); renderer.fit(); };
     $('clear-selection').onclick = () => { cancelActivity(true);cancelTokenResource();managedTools.close(false);executionNets.close(false); selection = null; firingTarget = null; decorate(); detail(); };
-    $('refresh').onclick = () => checkpointView || retainedCapture || checkpointBusy ? undefined : timeline.mode === 'live' ? loadFrame(null) : loadFrame(timeline.cursor);
+    $('refresh').onclick = () => checkpointView || retainedCapture || checkpointBusy ? undefined : timeline.mode === 'live' ? loadFrame(null, {followContributions: contributionPanel.state.follow}) : loadFrame(timeline.cursor);
     $('auto-refresh').onchange = schedule;
     $('search').oninput = () => { findIndex = -1; decorate(); };
     const find = () => { if (!frame)

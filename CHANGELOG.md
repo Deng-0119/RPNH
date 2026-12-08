@@ -10,6 +10,34 @@ metadata:
   status: maintained
 ---
 
+## v0.2.0
+
+- **Basic: independent Agents and self-authored Skills.** Use `/agent-profile FILE -- PROMPT` to choose a single Worker role and, optionally, one explicit local Skill directory with `SKILL.md`. Tool selections can narrow the existing HOST-approved list; a profile or Skill does not create a grant or select a provider. `/task ID audit` reads the selected task’s terminal and result references without opening the body. It is not business acceptance.
+- **MCP and plug-in inspection.** Provide an explicit local MCP tool selection to `rpnh plugins … list` or `check`. The list reports declarations, not runtime availability or actual calls. `rpnh plugins inspect --wheel FILE` reads inert metadata from a local wheel without installing or loading it. Plain `inspect` does not accept MCP selection.
+- **Optional Hooks and finite schedules.** Basic can explicitly attach a terminal-settlement observer to one task and poll, wait, or detach. Idle notices require the optional terminal dependency; attachment does not replay old settlements or create a durable notification service. The schedule command targets at most one eligible UTC slot, with no managed tools in the scheduled role; an explicitly selected slot keeps its own grace window and is never replaced by an adjacent slot.
+- **Viewer and Checker.** With contribution follow enabled, the Viewer can follow current frames; when returning from history, it waits for a valid live response before leaving the pinned view. An access refusal stops contribution follow and clears contribution evidence. The existing Owner-side content contract has a read-only Checker preview for the exact proposed outcome. A preview is not submission, settlement, or a public Checker command.
+- **Installation planning.** Human-readable output now explains that a local candidate cannot replace a published installation in place or cross versions in the same root. Use a separate root; compatible same-version local reconfiguration remains distinct. The plan’s JSON, exit codes, and install rules are unchanged.
+- **Grouped BOM example.** Adds the exportable `large_team_grouped_bom_mini` catalog entry with 14 files: fictional inputs, a deterministic local adapter, bilingual run/recovery instructions, independent recomputation, and original Registry readback. Historical WSL2 work completed 20 independent tasks across four pre-release builds, with four uninitialized launches excluded. The final v0.2.0 wheel was checked for catalog and example closure. This was not a fresh 20-task run on the final wheel, a parent PN join, a production result, or a five-second performance test.
+
+**Validated scope.** The final `rpnh_harness-0.2.0-py3-none-any.whl` passed a clean offline install and dependency check on WSL2 Linux x86-64 with CPython 3.12.14. In one ordinary Basic task, the same Worker read the explicitly selected Skill, called a local stdio MCP tool, and produced one Registry terminal and exact result. The `audit` and `result` references agreed. The task used a deterministic local test adapter with zero external model calls. Hook, Schedule, Viewer browser behavior, native Windows/macOS, other platforms, real external providers, and production-scale performance were not validated on this final wheel.
+
+## v0.2.0.dev11+large.team.4 (private example candidate, not released)
+
+- **Installed example:** Adds `large_team_grouped_bom_mini` with fictional BOM inputs, a deterministic local process adapter, bilingual run/recovery guides, independent business recomputation and original Registry readback. The retained local run completed 20 independent child tasks after three preserved failures across four candidate versions; four uninitialized launches remain separately recorded. The final merged result belongs to an audit child, not a parent PN join. Fresh final-version twenty-task startup, Browser and five-second HTTP performance remain untested.
+
+## v0.2.0.dev11 (private candidate, not released)
+
+- **Installation plan:** Human-readable output explains that a local candidate cannot replace a published installation or cross versions in the same root. Same-version reconfiguration requires a compatible existing local candidate. JSON, exit codes, and installation rules are unchanged.
+- **Viewer:** Returning from history or following contributions no longer presents a failed or old response as live. The Viewer keeps the pinned position until a valid live response arrives. An access refusal stops following and clears contribution evidence. These behaviors were checked in Chromium with retained data and injected response faults, not with a live multi-user service.
+
+## v0.2.0.dev10 (private candidate, not released)
+
+- **Basic:** `/task ID audit` shows the current terminal evidence and result references for a task in the selected session without reading the result body, granting access, or recording a business review. Existing `status` and `result` behavior is unchanged.
+
+## v0.2.0.dev9 (private candidate, not released)
+
+- **Fixed:** An explicitly selected UTC schedule slot keeps its own grace window even when an adjacent slot is also due; genuinely expired slots are still skipped and are never replaced by a different slot.
+
 ## v0.1.1 (2026-12-06)
 
 - **Faster workflow admission:** Reuse the graph view and preflight preparation within the same admission call to avoid duplicate work while preserving validation and rejection behavior.

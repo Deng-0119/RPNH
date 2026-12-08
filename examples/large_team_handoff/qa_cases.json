@@ -1,0 +1,40 @@
+{
+  "schema": "grouped-bom-qa-offline/v1",
+  "submissions": [
+    {
+      "group": "A",
+      "revision": "A-v1",
+      "report": {
+        "group": "A",
+        "shortages": [
+          {
+            "part": "A-100",
+            "missing": 2
+          }
+        ]
+      }
+    },
+    {
+      "group": "B",
+      "revision": "B-v1",
+      "report": {
+        "group": "B",
+        "shortages": []
+      }
+    },
+    {
+      "group": "B",
+      "revision": "B-v2",
+      "supersedes": "B-v1",
+      "report": {
+        "group": "B",
+        "shortages": [
+          {
+            "part": "B-200",
+            "missing": 1
+          }
+        ]
+      }
+    }
+  ]
+}

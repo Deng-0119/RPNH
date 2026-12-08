@@ -107,18 +107,24 @@ class BasicTerminal:
             print(terminal_text(body, multiline=True))
 
     def _complete(self, text: str, state: int) -> str | None:
-        line = self._readline.get_line_buffer().lstrip()
+        line = self._readline.get_line_buffer()
+        candidates = self._candidates(line, self._readline.get_begidx() == 0)
+        matches = [candidate for candidate in candidates if candidate.startswith(text)]
+        return matches[state] if state < len(matches) else None
+
+    @staticmethod
+    def _candidates(line: str, at_start: bool) -> tuple[str, ...]:
+        line = line.lstrip()
         if line.startswith("/frontend "):
             candidates = ("basic", "codex", "opencode", "dsh")
         elif line.startswith("/help "):
             from .help_catalog import help_topics
             candidates = ("tasks", *help_topics())
-        elif self._readline.get_begidx() == 0:
+        elif at_start:
             candidates = tuple(command.split()[0] for command, _ in BASIC_COMMANDS)
         else:
             candidates = ()
-        matches = [candidate for candidate in candidates if candidate.startswith(text)]
-        return matches[state] if state < len(matches) else None
+        return candidates
 
     def __enter__(self) -> BasicTerminal:
         if not self.interactive:
@@ -150,7 +156,7 @@ class BasicTerminal:
             for line in self._saved_history:
                 self._readline.add_history(line)
 
-    def read_message(self, *, focus: str, turn_state: str) -> str:
+    def read_message(self, *, focus: str, turn_state: str, idle_observer=None) -> str:
         if self.interactive:
             print()
             print(self._style("─" * self.width, "2"))
@@ -161,9 +167,21 @@ class BasicTerminal:
                       if self.color else "› ")
         else:
             prompt = f"RPNH[{terminal_text(focus)}] › "
+        idle_input = None
+        if self.interactive and idle_observer is not None:
+            try:
+                from .idle_prompt import read_line as idle_input
+            except ModuleNotFoundError as exc:
+                if exc.name not in {"prompt_toolkit", "wcwidth"}:
+                    raise
+                idle_observer.pause_idle()
+                print("Automatic Hook notices need the terminal-hooks extra; hooks poll/wait still work.")
         lines: list[str] = []
         while True:
-            line = input(prompt if not lines else "… ")
+            current_prompt = prompt if not lines else "… "
+            line = (idle_input(current_prompt, idle_observer, self._readline, self._candidates)
+                    if idle_input is not None and idle_observer.idle_active
+                    else input(current_prompt))
             continued = self.input_terminal and line.endswith("\\")
             lines.append(line[:-1] if continued else line)
             if not continued:

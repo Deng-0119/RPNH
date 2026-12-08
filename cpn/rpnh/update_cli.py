@@ -109,7 +109,11 @@ def _parser() -> argparse.ArgumentParser:
     apply.add_argument("--select", choices=("auto", "basic", "codex", "opencode", "dsh", "dsh-web"),
                        help="display choice for the complete new installation")
     apply.add_argument("--json", action="store_true")
-    plan = commands.add_parser("plan", help="read a local candidate's complete v2 frontend plan without installing")
+    plan = commands.add_parser(
+        "plan", help="read a local candidate's complete v2 frontend plan without installing",
+        epilog=("An upgrade-shaped plan is informational, not permission to apply. "
+                "Local candidates cannot replace a published installation or cross versions "
+                "in an existing local root; use a separate new root."))
     plan.add_argument("--candidate-wheel", type=Path, required=True)
     plan.add_argument("--root", type=Path, help="read a v2 root's complete selected set; no root is created")
     selection = plan.add_mutually_exclusive_group()
@@ -476,6 +480,14 @@ def main(argv=None) -> int:
                     print("  RPNH optional dependencies: " + (", ".join(result["root_extras"]) or "none (Basic closure)"))
                 for conflict in plan["conflicts"]:
                     print(f"  blocked: {conflict}")
+                if plan["operation"] == "upgrade":
+                    print("Unsupported in-place: a local candidate cannot replace a published "
+                          "installation or cross versions in an existing local root. "
+                          "Use a separate new root.")
+                elif plan["operation"] == "reconfigure":
+                    print("This can apply only to a compatible existing local-candidate "
+                          "installation. If the current installation is published, "
+                          "use a separate new root.")
                 print("Plan only. Fixed dependencies, runtime health, data admission and native qualification are not certified; no installation was created.")
             return 1 if result["plan"]["conflicts"] else 0
         if options.command == "recover":

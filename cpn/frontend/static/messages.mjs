@@ -1,5 +1,10 @@
 /** Built-in UI messages only. Never translate run data, IDs or user metadata. */
 export const EN = Object.freeze({
+  '当前没有可用的实时观察': 'No live observation is available',
+  '实时读取没有返回正式看板；未切换位置': 'The live request did not return a canonical dashboard; the view was not switched',
+  '实时读取返回了历史观察；没有切换位置': 'The live request returned a historical observation; the view was not switched',
+  '实时读取未获当前权限；原固定观察未刷新': 'Live access was denied; the previously pinned observation has not been refreshed',
+  '返回实时失败；仍停留在原固定观察': 'Could not return to live; staying on the previously pinned observation',
   "全图已缩小；搜索名称或 ID 并定位，可阅读单个节点。": "The full graph is zoomed out. Search a name or ID and Locate to read one node.",
   "自动刷新暂停：正在查看固定观察": "Auto refresh paused: inspecting a fixed observation",
   "读取超时；检查启动终端，稍后刷新或打开帮助。": "The read timed out. Check the launch terminal, then retry or open Help.",
@@ -63,6 +68,8 @@ export const EN = Object.freeze({
   "此检查点的该 firing 没有正式托管程序记录。": "No canonical managed program records for this firing at this checkpoint.",
 
   "暂停 · 贡献观察": "Paused · contribution observation",
+  "跟随实时贡献": "Follow live contributions",
+  "跟随实时主图；每次重新读取精确贡献": "Following the live graph; rereading exact contribution evidence each time",
   "保留当前主图观察；贡献证据绑定精确检查点": "Main graph retained; contribution evidence is bound to the exact checkpoint",
   "贡献记录的身份或范围无效": "Contribution record identity or scope is invalid",
   "有变更记录": "Recorded changes",

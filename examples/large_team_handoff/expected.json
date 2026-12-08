@@ -1,0 +1,23 @@
+{
+  "groups": [
+    {
+      "group": "A",
+      "shortages": [
+        {
+          "part": "A-100",
+          "missing": 2
+        }
+      ]
+    },
+    {
+      "group": "B",
+      "shortages": [
+        {
+          "part": "B-200",
+          "missing": 1
+        }
+      ]
+    }
+  ],
+  "total_missing": 3
+}

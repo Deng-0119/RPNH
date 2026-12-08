@@ -302,7 +302,12 @@ class UserContributionView:
                 facts[row['object_type']].append(exact(core.event_store, db, core.task_id, ref, row['object_type']))
         if self.reader.source_state(self.source_id)['source_ref']['ref'] != self.host._binding['task_ref']:
             raise ContributionAccessChanged('access_changed')
-        source_cut = self.reader.capture_cut(self.source_id, ordinal=cut)
+        with self.reader._temporary_cut(self.source_id, ordinal=cut) as source_cut:
+            return self._project_at_cut(selected, core, before, facts, source_cut)
+
+    def _project_at_cut(self, selected, core, before, facts, source_cut):
+        net_ref, checkpoint_ref, cut = (selected[k] for k in ('net_ref', 'checkpoint_ref', 'cut'))
+
         def qualified(ref):
             return SourceQualifiedVersionRef.from_dict({'schema_version': 'rpnh/collaboration/source_version_ref/v1',
                 'source_id': self.source_id, 'ref': ref}, catalog=core.catalog)

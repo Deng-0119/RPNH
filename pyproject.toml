@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpnh-harness"
-version = "0.1.1"
+version = "0.2.0"
 description = "Registry-governed agent harness with typed PetriNet execution"
 dynamic = ["readme"]
 license = "MIT"
@@ -38,13 +38,14 @@ Changelog = "https://github.com/Deng-0119/RPNH/blob/main/CHANGELOG.md"
 # Optional connectors remain opt-in; these pins match the reviewed bridge contracts.
 mcp = ["mcp==1.30.0"]
 skills = ["strictyaml==1.7.3"]
+terminal-hooks = ["prompt_toolkit==3.0.53", "wcwidth==0.9.4"]
 # Existing AgentLoop integration tests capture the numerical environment.
 # Keep these requirements explicit instead of relying on preinstalled packages.
 test = ["pytest>=8,<9", "numpy>=1.26,<3", "scipy>=1.11,<2"]
 
 [project.scripts]
 rpnh-bootstrap = "cpn.rpnh.bootstrap_entry:main"
-rpnh = "cpn.rpnh_cli:main"
+rpnh = "cpn.rpnh_console:main"
 rpnh-configure-providers = "cpn.rpnh.provider_setup:main"
 rpnh-dsh = "cpn.dsh.launcher:main"
 

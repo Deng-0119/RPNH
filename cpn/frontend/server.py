@@ -418,6 +418,7 @@ def handle_request(
     *,
     show_resources: bool = False,
     body: bytes = b"",
+    _begin_contribution_get: Callable[[], None] | None = None,
 ) -> RequestResponse:
     """Bound and sanitize every read projection, including POST selection."""
     try:
@@ -425,7 +426,8 @@ def handle_request(
             response = _error_response(400, "invalid_target")
         else:
             response = _handle_request(provider, method, target,
-                                       show_resources=show_resources, body=body)
+                                       show_resources=show_resources, body=body,
+                                       _begin_contribution_get=_begin_contribution_get)
     except _ResponseLimitError:
         response = _error_response(413, "scope_limit")
     except Exception:
@@ -442,6 +444,7 @@ def _handle_request(
     *,
     show_resources: bool = False,
     body: bytes = b"",
+    _begin_contribution_get: Callable[[], None] | None = None,
 ) -> RequestResponse:
     """Handle one request synchronously without opening a socket.
 
@@ -541,6 +544,8 @@ def _handle_request(
             action = getattr(provider, 'user_contributions', None)
             if not callable(action):
                 raise NotImplementedError('not_configured')
+            if method == "GET" and _begin_contribution_get is not None:
+                _begin_contribution_get()
             payload = action(**selected)
             if payload.get('schema_version') != SCHEMA or payload.get('selector') != selected:
                 raise ValueError('contribution response selector differs')
@@ -983,6 +988,7 @@ class _ProjectionHandler(BaseHTTPRequestHandler):
             target,
             show_resources=self.server.show_resources,
             body=body,
+            _begin_contribution_get=lambda: self.server._begin_contribution_get(self.request),
         )
         self._send_response(response)
 
@@ -1016,6 +1022,7 @@ class _ProjectionHTTPServer(ThreadingHTTPServer):
         *,
         max_connections: int = _MAX_CONNECTIONS,
         request_timeout_seconds: float = _REQUEST_TIMEOUT_SECONDS,
+        contribution_request_timeout_seconds: float | None = None,
         session_timeout_seconds: float = _SESSION_TIMEOUT_SECONDS,
     ) -> None:
         _validate_loopback(host)
@@ -1034,10 +1041,17 @@ class _ProjectionHTTPServer(ThreadingHTTPServer):
         self.provider = provider
         self.show_resources = show_resources
         self.request_timeout_seconds = float(request_timeout_seconds)
+        if contribution_request_timeout_seconds is not None:
+            if (isinstance(contribution_request_timeout_seconds, bool)
+                    or not math.isfinite(contribution_request_timeout_seconds)
+                    or contribution_request_timeout_seconds < request_timeout_seconds):
+                raise ValueError("contribution request budget must be finite and no shorter than the base budget")
+            contribution_request_timeout_seconds = float(contribution_request_timeout_seconds)
+        self.contribution_request_timeout_seconds = contribution_request_timeout_seconds
         self.session_timeout_seconds = float(session_timeout_seconds)
         self._slots = threading.BoundedSemaphore(max_connections)
         self._requests_lock = threading.Lock()
-        self._requests: dict[socket.socket, float] = {}
+        self._requests: dict[socket.socket, tuple[float, float]] = {}
         # Ephemeral socket observations only; business state remains in the
         # original command/delivery/receipt transactions.
         self._human_viewer_transports: dict[socket.socket, object] = {}
@@ -1074,7 +1088,8 @@ class _ProjectionHTTPServer(ThreadingHTTPServer):
                 self.shutdown_request(request)
             return
         with self._requests_lock:
-            self._requests[request] = time.monotonic()
+            accepted = time.monotonic()
+            self._requests[request] = (accepted, accepted + self.request_timeout_seconds)
         try:
             super().process_request(request, client_address)
         except BaseException:
@@ -1135,11 +1150,23 @@ class _ProjectionHTTPServer(ThreadingHTTPServer):
             pass
         request.close()
 
+    def _begin_contribution_get(self, request: socket.socket) -> None:
+        # The HTTP boundary and contribution selector have already passed.
+        # The trusted launcher may opt in; the default preserves the base budget.
+        budget = self.contribution_request_timeout_seconds
+        if budget is None:
+            return
+        with self._requests_lock:
+            current = self._requests.get(request)
+            if current is None or time.monotonic() >= current[1]:
+                raise TimeoutError("viewer request deadline expired")
+            self._requests[request] = (current[0], current[0] + budget)
+
     def service_actions(self) -> None:
         now = time.monotonic()
         with self._requests_lock:
-            overdue = [request for request, started in self._requests.items()
-                       if now - started >= self.request_timeout_seconds]
+            overdue = [request for request, (_, deadline) in self._requests.items()
+                       if now >= deadline]
         for request in overdue:
             self._fail_human_viewer_transport(request, "HTTP_DEADLINE")
             self._close_socket(request)
