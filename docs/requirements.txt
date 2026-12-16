@@ -1,2 +1,0 @@
-markdown-it-py>=4,<5
-PyYAML>=6,<7

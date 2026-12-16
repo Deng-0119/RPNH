@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpnh-harness"
-version = "0.2.0"
+version = "0.3.0"
 description = "Registry-governed agent harness with typed PetriNet execution"
-dynamic = ["readme"]
+readme = "README.md"
 license = "MIT"
 license-files = [
   "LICENSE",

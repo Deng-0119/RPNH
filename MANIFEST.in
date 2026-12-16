@@ -1,34 +1,4 @@
-include setup.py
-include CHANGELOG.md CHANGELOG_ZH.md
-include CONTRIBUTING.md CONTRIBUTING_ZH.md
-include LICENSE README.md README_ZH.md
-include SECURITY.md SECURITY_ZH.md
-include THIRD_PARTY_NOTICES.md
-
-recursive-include docs *.json *.md *.txt *.svg *.png
+include LICENSE THIRD_PARTY_NOTICES.md README.md
 recursive-include examples *.json *.md *.png *.py *.toml *.txt *.zip *.in
-recursive-include examples *.svg *.html *.js *.css *.csv *.parquet *.sh *.sql LICENSE LICENSE-* Dockerfile
-include examples/harnessaudit_office/results/*.csv
-include examples/harnessaudit_office/comparison/*.csv
-recursive-include scripts *.py *.sh
-recursive-include tools *.py
-include tests/environment_neutral_fixture.py
-recursive-include tests/fixtures/environment_neutral *.py
-
-# Keep development sessions and machine-local data out of source distributions.
-global-exclude AGENTS.md AGENTS.local.md CLAUDE.md GEMINI.md *.log *.py[cod]
-prune .agents
-prune .codex
-prune .claude
-prune handoffs
-prune logs
-prune runs
-prune notes
-prune reports
-prune docs/validation
-
-# Public installation entry and export helpers.
-recursive-include packaging *.py *.md *.json *.mjs
-
-# Optional OAuth HOST remains a separately installed distribution.
-recursive-include packaging/github-oauth-host *.py *.toml *.md LICENSE
+recursive-include packaging/npm-bootstrap *.mjs
+recursive-include docs/guides *.md

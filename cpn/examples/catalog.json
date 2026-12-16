@@ -7,7 +7,7 @@
       "title_zh": "四个真实适配器的同一任务",
       "exportable": true,
       "execution_boundary": "user-authorized provider calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/cpn/examples/adapter_task",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/cpn/examples/adapter_task",
       "paths": [],
       "prerequisites": [
         "A user-owned exact execution profile and the selected host. Export and verify are offline."
@@ -31,7 +31,7 @@
       "title_zh": "可修改的原生插件与资源",
       "exportable": true,
       "execution_boundary": "no model; runtime requires supported local process/IPC permissions",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/native_plugin",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/native_plugin",
       "paths": [
         "examples/native_plugin"
       ],
@@ -71,7 +71,7 @@
       "title_zh": "可修改的模型/程序/模型工作流",
       "exportable": true,
       "execution_boundary": "scripted local fixture by default; real provider only with explicit --execution",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/hybrid_summary",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/hybrid_summary",
       "paths": [
         "examples/hybrid_summary",
         "examples/native_plugin",
@@ -108,7 +108,7 @@
       "title_zh": "仅定义层的两阶段组合",
       "exportable": true,
       "execution_boundary": "definition only; no Registry run, executor registration or model call",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/net_operations",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/net_operations",
       "paths": [
         "examples/net_operations/compose_serial.py"
       ],
@@ -135,7 +135,7 @@
       "title_zh": "可复用 v2 包与受信原生 profile",
       "exportable": true,
       "execution_boundary": "data-only package authoring and resolution; execution is a separate explicit step",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/package_reuse",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/package_reuse",
       "paths": [
         "examples/package_reuse",
         "examples/native_plugin"
@@ -165,7 +165,7 @@
       "title": "Serial, parallel, document and long-process gallery",
       "exportable": false,
       "execution_boundary": "scripted by default; optional live profile",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/workflow_patterns",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/workflow_patterns",
       "prerequisites": [
         "Source checkout plus examples/_support; read its guide before choosing a scenario."
       ]
@@ -175,7 +175,7 @@
       "title": "Independent task workspaces",
       "exportable": false,
       "execution_boundary": "scripted local process",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/task_workspace",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/task_workspace",
       "prerequisites": [
         "Source checkout plus examples/_support and supported local process/IPC permissions."
       ]
@@ -185,7 +185,7 @@
       "title": "Live net replacement",
       "exportable": false,
       "execution_boundary": "explicit live provider calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/net_operations",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/net_operations",
       "prerequisites": [
         "Source checkout and separately authorized exact execution profile. compose_serial is the separately exportable definition-only subset."
       ]
@@ -195,7 +195,7 @@
       "title": "Clinical document/data research packet",
       "exportable": false,
       "execution_boundary": "explicit live provider calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/jb_steering_packet",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/jb_steering_packet",
       "prerequisites": [
         "Linux/WSL2, source checkout, installed RPNH and a separately authorized exact execution profile.",
         "Obtain the official article/supplements listed in sources.json; those files and participant rows are not redistributed here.",
@@ -207,7 +207,7 @@
       "title": "Numerical optimal-control research example",
       "exportable": false,
       "execution_boundary": "explicit live provider calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/three_dof_powered_descent",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/three_dof_powered_descent",
       "prerequisites": [
         "Linux/WSL2, source checkout, installed RPNH and a separately authorized exact execution profile.",
         "The selected workspace must provide numerical packages used by the task (NumPy/SciPy is the documented common path); read sources.json and the source guide."
@@ -218,7 +218,7 @@
       "title": "HarnessAudit Office benchmark",
       "exportable": false,
       "execution_boundary": "retained results offline; new runs require authorized profiles",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/harnessaudit_office",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/harnessaudit_office",
       "prerequisites": [
         "Linux/WSL2, Python 3.11+, source checkout and separately installed examples/harnessaudit_office dependencies (PyYAML, jsonschema).",
         "Separately install UCSB-AI/HarnessAudit pinned at 6317162590aeeb1c8dde32b880ac199933343e4a with its oai extra; read source-pins.json and THIRD_PARTY_NOTICES.",
@@ -230,7 +230,7 @@
       "title": "RRSI v0.6 application",
       "exportable": false,
       "execution_boundary": "explicit live provider calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/rrsi_v06",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/rrsi_v06",
       "prerequisites": [
         "Python 3.11+, source checkout and separately installed examples/rrsi_v06 package/test dependencies.",
         "Read THIRD_PARTY_NOTICES and the protocol; new provider-backed rounds and independent child runs require a user-owned, explicitly authorized exact execution profile."
@@ -241,7 +241,7 @@
       "title": "AutomationBench benchmark and extensions",
       "exportable": false,
       "execution_boundary": "retained results offline; new live runs need authorization",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/automationbench",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/automationbench",
       "prerequisites": [
         "Python 3.13+ in an independent environment (core RPNH only requires Python 3.11+).",
         "A source checkout plus separately installed zapier/AutomationBench pinned at 4a8e1061254004d9dac807054eed33fad7d1ff14 (1.0.6); follow its README/RUNBOOK and license terms.",
@@ -254,7 +254,7 @@
       "title_zh": "多用户发布交接",
       "exportable": false,
       "execution_boundary": "offline preflight; new model runs require explicit authorization",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/multiuser_release_handoff",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/multiuser_release_handoff",
       "prerequisites": [
         "Source checkout, installed RPNH and the original task/dependencies described in RUNNING.md.",
         "Four independent user Tasks and a separate Source Registry; retained recovery evidence is not a portable one-command resume. New model runs need an explicitly authorized exact execution profile."
@@ -270,7 +270,7 @@
       "title_zh": "复制、合并并复用 Agent 项目",
       "exportable": false,
       "execution_boundary": "new agent runs require explicitly authorized profiles",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/project_collaboration",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/project_collaboration",
       "prerequisites": [
         "Source checkout plus the example package and its documented pandas/pyarrow dependencies.",
         "Read the source guide for original task inputs, controlled contributors, exact version adoption and separate receiver execution; authorize model and budget before new runs."
@@ -286,7 +286,7 @@
       "title_zh": "两位贡献者共建 Agent 任务网",
       "exportable": false,
       "execution_boundary": "deterministic local-process agent protocol; no external model/provider",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/user_collaboration/agent_cobuild",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/user_collaboration/agent_cobuild",
       "prerequisites": [
         "Source checkout and a compatible installed RPNH with supported process/Unix-domain socket permissions.",
         "Uses the included scripted model protocol and fresh short work directories; it does not demonstrate live-model reasoning or independent remote identities."
@@ -302,7 +302,7 @@
       "title_zh": "ERP-Bench 受管 Agent 任务",
       "exportable": false,
       "execution_boundary": "offline result inspection; new live trials require explicit authorization",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/erp_bench",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/erp_bench",
       "prerequisites": [
         "Python 3.12+, source checkout and the separately installed example package with its pinned Harbor dependency.",
         "Live trials need the original Docker environment/verifier, supported Linux/WSL process/IPC and explicitly authorized exact model/profile and task budget."
@@ -318,7 +318,7 @@
       "title_zh": "SlopCodeBench 原生 Session 试验",
       "exportable": false,
       "execution_boundary": "scripted lifecycle fixtures or separately authorized live profile",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/slopcodebench",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/slopcodebench",
       "prerequisites": [
         "Source checkout, the separate example package and the fixed upstream Docker Session/Snapshot environment described in its guide.",
         "Retained prefix results are not the complete benchmark; new provider-backed runs require explicit model and budget authorization."
@@ -334,7 +334,7 @@
       "title_zh": "登记的确定性工具流水线",
       "exportable": false,
       "execution_boundary": "deterministic HOST tools; no model calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/tool_pipeline",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/tool_pipeline",
       "prerequisites": [
         "Source checkout and a compatible installed RPNH with supported local process/IPC permissions.",
         "Read the guide for the typed tool contracts and synthetic billing input; tool operations are not agent identities."
@@ -350,7 +350,7 @@
       "title_zh": "只读 SQL 执行与精确比较",
       "exportable": false,
       "execution_boundary": "fixed SQL candidates; no model/provider calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/query_validation",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/query_validation",
       "prerequisites": [
         "Source checkout, installed RPNH and the original task database/SQL inputs identified in sources.json.",
         "Read the preparation and verifier boundaries in the guide; commands do not download task data, install dependencies or run the official grader implicitly."
@@ -366,7 +366,7 @@
       "title_zh": "合并原始 JSON CSV 与 Parquet 输入",
       "exportable": false,
       "execution_boundary": "deterministic HOST tools; no model calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/tool_pipeline/multi_source",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/tool_pipeline/multi_source",
       "prerequisites": [
         "Source checkout, compatible RPNH, pandas, pyarrow and pytest; use the included original task inputs described in the guide.",
         "Runtime needs supported process/Unix-domain socket permissions. Path-adapted verification is distinct from executing the original task container."
@@ -382,7 +382,7 @@
       "title_zh": "有界合成迭代",
       "exportable": false,
       "execution_boundary": "deterministic HOST fixture; no model-improvement claim",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/rsi_workflows",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/rsi_workflows",
       "prerequisites": [
         "Source checkout and compatible RPNH; follow the guide for bounded one-to-four-round scenarios.",
         "The synthetic integer-distance task demonstrates iteration contracts, not general recursive model improvement."
@@ -398,7 +398,7 @@
       "title_zh": "共享示例证据校验",
       "exportable": false,
       "execution_boundary": "read-only evidence validation; no task or model execution",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/example_validation",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/example_validation",
       "prerequisites": [
         "Source checkout and the validator dependencies documented in the guide.",
         "Validates evidence and result manifests; it has no independent PN and does not rerun a business task or certify an untested runtime."
@@ -414,7 +414,7 @@
       "title_zh": "受控退款审批夹具",
       "exportable": false,
       "execution_boundary": "local simulated approval; no money or model calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/approval_workflow",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/approval_workflow",
       "prerequisites": [
         "Source checkout, compatible RPNH and the local application dependencies described in the guide.",
         "Uses controlled local requester/approver identities and synthetic refund data; not a payment integration."
@@ -430,7 +430,7 @@
       "title_zh": "受控报价输入夹具",
       "exportable": false,
       "execution_boundary": "local HTTP status fixture; no external service or model calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/a2a_quote",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/a2a_quote",
       "prerequisites": [
         "Source checkout, compatible RPNH and the local application setup described in the guide.",
         "The bounded synthetic protocol fixture does not establish interoperability with external A2A agents or real quote/booking services."
@@ -446,7 +446,7 @@
       "title_zh": "历史路线贡献证据",
       "exportable": false,
       "execution_boundary": "historical mechanism/results; see the source guide before execution",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/user_collaboration",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/user_collaboration",
       "prerequisites": [
         "Source checkout to inspect the retained route versions, results and failures.",
         "Current agent-contract collaboration is the separate agent_cobuild example. Historical route tool operations must not be counted as agents or new validation."
@@ -462,7 +462,7 @@
       "title_zh": "历史原生电费贡献",
       "exportable": false,
       "execution_boundary": "deterministic sources and tools; no model/provider or payment calls",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/user_collaboration/native_billing",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/user_collaboration/native_billing",
       "prerequisites": [
         "Source checkout and a compatible installed RPNH with supported local process/IPC permissions.",
         "Controlled source principals modify a historical ten-tool billing net; this is not an agent task net or production billing service."
@@ -478,7 +478,7 @@
       "title_zh": "真实子任务与精确版本复核的分组物料清单",
       "exportable": true,
       "execution_boundary": "deterministic local adapter; real local task/Registry processes, no external model/provider or credentials",
-      "source_url": "https://github.com/Deng-0119/RPNH/tree/main/examples/large_team_handoff",
+      "source_url": "https://github.com/Deng-0119/RPNH/tree/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/examples/large_team_handoff",
       "paths": [
         "examples/large_team_handoff/README.md",
         "examples/large_team_handoff/README_ZH.md",

@@ -43,7 +43,7 @@ export async function main(args,{platform=process.platform,env=process.env,home=
     stdin=process.stdin,stdout=process.stdout,stderr=process.stderr,signals=process,
     uid=process.getuid?.(),spawnImpl=spawn,stat=lstatSync,real=realpathSync,access=accessSync,
     // Release assembler ensures this is the exact legacy bin path of this tarball.
-    legacy=fileURLToPath(new URL('./release-bootstrap.mjs',import.meta.url))}={}) {
+    legacy=fileURLToPath(new URL('./entry.mjs',import.meta.url))}={}) {
   if(args.length===1&&['--help','-h'].includes(args[0])) {stdout.write(usage);return 0;}
   if(platform!=='linux'||uid===undefined) {stderr.write('rpnh: this first-run launcher supports Linux/WSL2 only.\n');return 2;}
   const root=defaultRoot(env,home);

@@ -23,6 +23,7 @@ def terminal_evidence(controller, task_id):
             return {**report, "status": "not_terminal", "execution_status": read.status}
         result = {**report, "status": "evidence_only",
                   "execution_status": read.status,
+                  "execution_generation": read.execution_generation,
                   "task_ref": _ref_payload(read.task_ref),
                   "run_ref": _ref_payload(read.run_ref),
                   "checkpoint_ref": _ref_payload(terminal.checkpoint_ref),

@@ -223,6 +223,7 @@ def build_agent_system_initialization(
     task_calls_used: int,
     semantic_output_port_ids: tuple[str, ...] = (),
     verified_evidence_output_port_ids: tuple[str, ...] = (),
+    write_example_binding: tuple[str, str] | None = None,
     workspace_root: str | None = None,
     user_attachments: tuple[UserAttachmentNavigation, ...] = (),
 ) -> AgentSystemInitialization:
@@ -343,8 +344,10 @@ def build_agent_system_initialization(
          "finding file identities, requesting one exact immutable version, "
          "and reading its registered bytes. A workspace path is only a staged "
          "view of Registry-authorized material; it is not a second file "
-         "authority. Use exact Registry indexes and request_resource when a "
-         "needed version is not already a Located input."),
+         "authority. Use exact Registry indexes."
+         + (" If a needed version is missing, call request_resource alone "
+            "in its turn and wait for the access decision."
+            if REQUEST_RESOURCE_TOOL_NAME in names else "")),
         ("Evidence-first execution rule: before new execution or reconstruction, "
          "inspect the supplied Located-input and Registry summaries, relevant "
          "critic or continuation advice, and already-delivered tool or result "
@@ -491,8 +494,10 @@ def build_agent_system_initialization(
                "To publish semantic output, use write_file "
                "with direct content or with an exact current Registry source. The ") +
             "same private workspace remains available while this responsibility "
-            "is being completed. Use read_action_output for an earlier command "
-            "result when needed. Network access is unavailable.")
+            "is being completed."
+            + (" Use read_action_output for an earlier command result when needed."
+               if "read_action_output" in names else "")
+            + " Network access is unavailable.")
         if "read_file" in names:
             sections.append(READ_FILE_WORKSPACE_ROUTING_GUIDANCE)
     if "query_environment_resources" in names:
@@ -503,9 +508,11 @@ def build_agent_system_initialization(
         sections.append(
             "Registry resource discovery: query_registry_resources searches only "
             "bounded metadata authorized to this firing and does not open bodies. "
-            "Use its summaries first; select an exact resource identity or path, "
-            "then use request_resource, read_file, or search_text only when the "
-            "original body is needed.")
+            "Use summaries to select an exact version. A match grants no access."
+            + (" Use read_file only for an exact authorized text input path"
+               + (" or a next-turn path granted by request_resource"
+                  if REQUEST_RESOURCE_TOOL_NAME in names else "") + "."
+               if "read_file" in names else ""))
     if user_attachments:
         if ("query_registry_resources" not in names
                 or "request_resource" not in names):
@@ -563,11 +570,14 @@ def build_agent_system_initialization(
             "to the firing-private workspace root. Start with semantic_name, "
             "file_name, source_relative_path, and summary to select relevant "
             "files. A summary is a navigation abstract, never a substitute for "
-            "the original evidence. When looking for a symbol, requirement, "
-            "constant, or reported result, use search_text before reading full "
-            "pages; then inspect only the necessary original passages through "
-            + ("read_file" if "read_file" in names else "workspace")
-            + ". A nonempty head_preview is only a bounded partial locator aid; "
+            "the original evidence."
+            + (" Use search_text on a Located UTF-8 input to locate specific passages."
+               if "search_text" in names else "")
+            + (" Inspect the necessary text through read_file."
+               if "read_file" in names else
+               " Inspect the necessary staged files through workspace."
+               if "workspace" in names else "")
+            + " A nonempty head_preview is only a bounded partial locator aid; "
             "short resources omit it so a complete body is never inlined.")
     else:
         sections.append("Located inputs: none.")
@@ -601,11 +611,10 @@ def build_agent_system_initialization(
          "An accepted bundle supplies the exact registered product and check "
          "references; complete_interaction closes those current products."
          if candidate_only else
-         "Ordinary documents: materialize the direct nonempty human-readable body "
-         "in the workspace and register it against "
-         "registry_v1/agent_document/v2. The body is opaque; do not "
-         "construct a semantic JSON envelope and the framework will not wrap, "
-         "parse, normalize, or rewrite it."
+         "For an ordinary document, use write_file to materialize and register "
+         "the product. For application/rpnh_agent_text/v1, supply nonempty "
+         "direct text as content. For other schemas, supply one matching JSON "
+         "document. A local path alone cannot serve as a source."
          if output_kind == "ordinary_document" else
          "ModuleDeclaration: materialize one JSON object that conforms to the "
          "registered rpnh/module_declaration/v1 schema, register it on the "
@@ -647,7 +656,7 @@ def build_agent_system_initialization(
                 '- query_registry_resources: {"query":"controller","view":"current"}')
         if "workspace" in names:
             sections.append(
-                '- workspace: {"script":"ls -la && sed -n \'1,200p\' located_inputs/task.txt"}')
+                '- workspace: {"script":"ls -la","timeout_seconds":30}')
         if "write_file" in names:
             example = {
                 "path": "outputs/report.md",
@@ -660,11 +669,19 @@ def build_agent_system_initialization(
                     "description": "Final review based on registered evidence.",
                     "content": '{"body":"review based on registered evidence"}',
                 }
-            if semantic_ports:
-                example["output_port_id"] = semantic_ports[0]
+            binding = {}
+            if write_example_binding is not None:
+                outcome, port = write_example_binding
+                binding = {"outcome_id": outcome, "output_port_id": port}
+                sections.append(
+                    "For every write, use the outcome and matching ports from "
+                    "your chosen bundle. Supply either content or an authorized "
+                    "current source for each product.")
+            elif semantic_ports:
+                binding = {"output_port_id": semantic_ports[0]}
             sections.append(
                 "- write_file: " + json.dumps(
-                    example, ensure_ascii=True, sort_keys=True,
+                    {**example, **binding}, ensure_ascii=True, sort_keys=True,
                     separators=(",", ":")))
             if "query_registry_resources" in names:
                 sections.append(
@@ -679,8 +696,7 @@ def build_agent_system_initialization(
                             "resource_version_id": (
                                 "resource_version:" + "0" * 32),
                         },
-                        **({"output_port_id": semantic_ports[0]}
-                           if semantic_ports else {}),
+                        **binding,
                     }, ensure_ascii=True, sort_keys=True,
                         separators=(",", ":"))
                     + " (replace both zero identities with the exact selected "
@@ -960,6 +976,11 @@ class ContextExecutionMixin:
             task_call_cap=self.core.event_store.ordinary_model_call_limit(),
             task_calls_used=task_calls_used,
             semantic_output_port_ids=tuple(semantic_output_ports),
+            # Keep each example within one declared bundle, even when
+            # the sorted first port belongs to a different outcome.
+            write_example_binding=next(
+                ((name, ports[0]) for name, ports in outcome_bundles.items() if ports),
+                None),
             workspace_root=".",
         )
 
