@@ -19,7 +19,7 @@ import socket
 import threading
 import time
 from typing import Any, Callable, Mapping
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, quote
 import webbrowser
 
 
@@ -46,6 +46,8 @@ _ASSETS = {
     "/registry-browser.mjs": ("registry-browser.mjs", "application/javascript; charset=utf-8"),
     "/registry-positions.mjs": ("registry-positions.mjs", "application/javascript; charset=utf-8"),
     "/registry-browser.css": ("registry-browser.css", "text/css; charset=utf-8"),
+    "/capability-facts.mjs": ("capability-facts.mjs", "application/javascript; charset=utf-8"),
+    "/capability-facts.css": ("capability-facts.css", "text/css; charset=utf-8"),
     "/help-catalog.json": ("help-catalog.json", "application/json; charset=utf-8"),
     "/user-contributions.mjs": ("user-contributions.mjs", "text/javascript; charset=utf-8"),
     "/source-observation.mjs": ("source-observation.mjs", "text/javascript; charset=utf-8"),
@@ -411,6 +413,121 @@ def _response(status: int, content_type: str, body: bytes = b"") -> RequestRespo
     return RequestResponse(status, headers, body)
 
 
+def _ordinary_live_pair_action(provider):
+    # Generic providers retain the old API. Import the native provider only
+    # on the explicitly selected ordinary path, never for a capability probe.
+    native_type = type(provider)
+    if (native_type.__module__, native_type.__name__) != (
+            'cpn.frontend.dashboard', 'RegistryDashboard'):
+        return None
+    from .dashboard import RegistryDashboard
+    if (native_type is RegistryDashboard
+            and provider.ordinary_live_pair_enabled
+            and not getattr(provider, 'comparison_only', False)):
+        return provider.live_pair
+    return None
+
+
+def _selected_review_action(provider, *, investigation=False):
+    native_type = type(provider)
+    if (native_type.__module__, native_type.__name__) != ('cpn.frontend.comparison_context','ComparisonProvider'):
+        return None
+    from .comparison_context import ComparisonProvider
+    if native_type is ComparisonProvider and provider.selected_execution_review_enabled:
+        return provider.selected_turn_investigation if investigation else provider.selected_execution_review
+    return None
+
+
+def _selected_review_page(action, query, *, investigation=False):
+    # Native same-UID Viewer page. Explicit local query, existing scope, no
+    # filesystem paths/imports, no remote scripts, no HTML from data.
+    from html import escape
+    from cpn.rpnh.collaboration.share_packages import strict_json
+    params = parse_qs(query, keep_blank_values=True, strict_parsing=True) if query else {}
+    if params and (set(params) != {'selection'} or len(params['selection']) != 1):
+        return _error_response(400,'invalid_query')
+    payload = params['selection'][0] if params else ''
+    if len(payload.encode('utf-8')) > 65536:
+        return _error_response(413,'scope_limit')
+    result = ''
+    route='/selected-turn-investigation' if investigation else '/selected-execution-review'
+    title='Selected turn investigation' if investigation else 'Selected execution review'
+    instructions=('One explicitly selected source and current cut, one or two exact turns and one or more selected actions. '
+        'Selection fields: source_id, run, rounds [{neutral, attempt, optional call/provider/materialization/terminal}], '
+        'actions [exact action refs], optional inspect_selected_materials (false by default). '
+        'Only registered recipe projections, never actual model visibility or use. ')
+    if payload:
+        try:
+            data = action(strict_json(payload.encode('utf-8'),path=route[1:]))
+            result = '<h2>Canonical selected facts</h2><pre>'+escape(json.dumps(data,ensure_ascii=False,indent=2))+'</pre>'
+        except Exception as exc:
+            code = getattr(exc,'code','INVALID_OR_UNAVAILABLE')
+            return _error_response(403 if code in {'NOT_DISCLOSED','ACCESS_CHANGED','MATERIAL_ACCESS_NOT_GRANTED'} else
+                413 if code=='LIMIT_EXCEEDED' else 400,'not_disclosed' if code=='NOT_DISCLOSED' else 'review_unavailable')
+    page = ('<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>'+title+'</title>'
+        '<style>body{font:16px system-ui;margin:2rem;max-width:76rem}textarea{width:100%;height:14em}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>'
+        '<a href="/">Viewer</a> · <a href="/registry">Registry indexes</a><h1>'+title+'</h1>'
+        '<p>Private, read-only, one current canonical cut. Paste exact local references from the authorized Registry index. '
+        'A recipe/receipt is not a wire observation; unknown is not absence.</p>'+
+        ('<p>'+instructions+'</p>' if investigation else '')+
+        '<form method="get" action="'+route+'"><label for="selection">Selection JSON</label><br>'
+        '<textarea id="selection" name="selection" required>'+escape(payload)+'</textarea><br>'
+        '<button type="submit">'+('Investigate selected turns' if investigation else 'Review selected execution')+'</button></form>'+result+'</html>')
+    raw = page.encode('utf-8')
+    if len(raw)>_MAX_RESPONSE_BYTES: raise _ResponseLimitError
+    response = _response(200,'text/html; charset=utf-8',raw)
+    # Existing general Viewer denies forms; permit only this same-origin
+    # read-only GET route. All other response policies remain untouched.
+    return RequestResponse(response.status,{**response.headers,'Content-Security-Policy':
+        response.headers['Content-Security-Policy'].replace("form-action 'none'","form-action 'self'")},response.body)
+
+
+def _artifact_save_action(provider):
+    # Only an explicitly opted-in original independent Viewer. Neither local
+    # dashboard projections, managed human deliveries, nor generic providers
+    # acquire this output on account of a similarly named method.
+    native_type = type(provider)
+    if (native_type.__module__, native_type.__name__) != (
+            'cpn.frontend.comparison_context', 'ComparisonProvider'):
+        return None
+    from .comparison_context import ComparisonProvider
+    if native_type is ComparisonProvider and provider.artifact_save_enabled:
+        return provider.save_registered_artifact
+    return None
+
+
+def _artifact_save_response(provider, target, body):
+    from .registry_browser import RegistryBrowserError
+    from cpn.rpnh.collaboration.share_packages import strict_json
+    try:
+        if urlsplit(target).query:
+            raise RegistryBrowserError()
+        action = _artifact_save_action(provider)
+        if action is None:
+            raise RegistryBrowserError('unsupported')
+        try:
+            data = strict_json(body, path='registry-artifact-save-request')
+        except (ValueError, TypeError, RuntimeError) as exc:
+            raise RegistryBrowserError() from exc
+        if type(data) is not dict or set(data) != {'handle'}:
+            raise RegistryBrowserError()
+        result = action(handle=data['handle'], transport_max=_MAX_RESPONSE_BYTES)
+        payload = result.pop('bytes')
+        metadata = quote(json.dumps(result, ensure_ascii=False, separators=(',', ':')), safe='')
+        if len(metadata) > _MAX_HEADER_BYTES // 2:
+            raise RegistryBrowserError('scope_limit')
+        response = _response(200, 'application/octet-stream', payload)
+        return RequestResponse(response.status, {**response.headers,
+            'Content-Disposition': 'attachment; filename="' + result['filename'] + '"',
+            'X-RPNH-Artifact-Selection': metadata}, response.body)
+    except RegistryBrowserError as error:
+        status = {'invalid_query':400, 'access_changed':403, 'not_disclosed':403,
+                  'stale_observation':409, 'scope_limit':413, 'unsupported':501,
+                  'governed_delivery_required':409,'material_disabled':409,
+                  'material_availability_unknown':503}.get(error.code,503)
+        return _error_response(status, error.code)
+
+
 def handle_request(
     provider: ProjectionProvider,
     method: str,
@@ -419,6 +536,7 @@ def handle_request(
     show_resources: bool = False,
     body: bytes = b"",
     _begin_contribution_get: Callable[[], None] | None = None,
+    _begin_artifact_list_get: Callable[[], None] | None = None,
 ) -> RequestResponse:
     """Bound and sanitize every read projection, including POST selection."""
     try:
@@ -427,7 +545,8 @@ def handle_request(
         else:
             response = _handle_request(provider, method, target,
                                        show_resources=show_resources, body=body,
-                                       _begin_contribution_get=_begin_contribution_get)
+                                       _begin_contribution_get=_begin_contribution_get,
+                                       _begin_artifact_list_get=_begin_artifact_list_get)
     except _ResponseLimitError:
         response = _error_response(413, "scope_limit")
     except Exception:
@@ -445,6 +564,7 @@ def _handle_request(
     show_resources: bool = False,
     body: bytes = b"",
     _begin_contribution_get: Callable[[], None] | None = None,
+    _begin_artifact_list_get: Callable[[], None] | None = None,
 ) -> RequestResponse:
     """Handle one request synchronously without opening a socket.
 
@@ -454,18 +574,63 @@ def _handle_request(
     """
     method = method.upper()
     path = urlsplit(target).path
+    artifact_route = path == "/api/registry-artifact-save" and _artifact_save_action(provider) is not None
+    if artifact_route:
+        if method != "POST":
+            return _error_response(405, "explicit_save_required")
+        return _artifact_save_response(provider, target, body)
     if method not in {"GET", "HEAD"} and not (method == "POST" and path in {
             "/api/v2/comparison-context", "/api/material-management"}):
         return _response(
             405, "text/plain; charset=utf-8", "只支持 GET 和 HEAD".encode("utf-8"))
     if path == "/":
+        bootstrap = {"showResources": show_resources, "comparisonOnly": bool(getattr(provider, "comparison_only", False))}
+        if _ordinary_live_pair_action(provider) is not None:
+            bootstrap["ordinaryLivePair"] = True
         body = _static_bytes("index.html").replace(
-            b"__NET_VIEW_BOOTSTRAP__",
-            json.dumps({"showResources": show_resources, "comparisonOnly": bool(getattr(provider, "comparison_only", False))}).encode("utf-8"),
+            b"__NET_VIEW_BOOTSTRAP__", json.dumps(bootstrap).encode("utf-8"),
         )
+        if _selected_review_action(provider) is not None:
+            body = body.replace(b"</body>", b'<p><a href="/selected-execution-review">Selected execution review</a></p></body>',1)
+        if _selected_review_action(provider,investigation=True) is not None:
+            body = body.replace(b"</body>", b'<p><a href="/selected-turn-investigation">Selected turn investigation</a></p></body>',1)
         if len(body) > _MAX_RESPONSE_BYTES:
             raise _ResponseLimitError
         response = _response(200, "text/html; charset=utf-8", body)
+    elif path == "/selected-execution-review":
+        action = _selected_review_action(provider)
+        if action is None:
+            response = _error_response(501,'unsupported')
+        elif method != 'GET' or body:
+            response = _error_response(400,'invalid_query')
+        else:
+            response = _selected_review_page(action,urlsplit(target).query)
+    elif path == "/selected-turn-investigation":
+        action = _selected_review_action(provider,investigation=True)
+        if action is None:
+            response = _error_response(501,'unsupported')
+        elif method != 'GET' or body:
+            response = _error_response(400,'invalid_query')
+        else:
+            response = _selected_review_page(action,urlsplit(target).query,investigation=True)
+    elif path == "/capability-facts":
+        if _ordinary_live_pair_action(provider) is None:
+            response = _error_response(501, 'unsupported')
+        elif urlsplit(target).query or body:
+            response = _error_response(400, 'invalid_query')
+        else:
+            response = _response(200, 'text/html; charset=utf-8', _static_bytes('capability-facts.html'))
+    elif path == "/api/capability-facts":
+        if method != 'GET' or urlsplit(target).query or body:
+            response = _error_response(400, 'invalid_query')
+        elif _ordinary_live_pair_action(provider) is None:
+            response = _error_response(501, 'unsupported')
+        else:
+            data = provider.selected_task_capability_facts()
+            if data.get('schema') != 'rpnh/selected_task_capability_facts/v1':
+                response = _error_response(503, 'read_failed')
+            else:
+                response = _response(200, 'application/json; charset=utf-8', _json_body(data))
     elif path == "/registry":
         response = _response(200, "text/html; charset=utf-8", _static_bytes("registry-browser.html"))
     elif path == "/api/material-management":
@@ -492,6 +657,13 @@ def _handle_request(
             action = getattr(provider, "registry_browser", None)
             if not callable(action):
                 raise RegistryBrowserError("unsupported")
+            # Only a trusted opted-in independent Viewer list request can use
+            # this separate read budget. The ordinary session still authorizes
+            # the exact source, selector, and disclosure; no body or grant is widened.
+            if (method == "GET" and params.get("action") == "list"
+                    and _artifact_save_action(provider) is not None
+                    and _begin_artifact_list_get is not None):
+                _begin_artifact_list_get()
             payload = action(params)
             if payload.get("schema_version") != "rpnh/registry_browser/v1":
                 raise RegistryBrowserError("read_failed")
@@ -756,14 +928,33 @@ def _handle_request(
         else:
             try:
                 query = parse_qs(urlsplit(target).query, keep_blank_values=True)
-                allowed = {"cursor"} if path.endswith("dashboard") else {"before", "limit"}
-                if set(query) - allowed or any(len(v) != 1 or not v[0].isascii() or not v[0].isdecimal() for v in query.values()):
-                    raise ValueError("invalid dashboard query")
-                params = {k: int(v[0]) for k, v in query.items()}
-                payload = action(**params)
-                if path.endswith("dashboard"):
-                    _validate_projection(payload["net"])
-                response = _response(200, "application/json; charset=utf-8", _json_body(payload))
+                if path.endswith("dashboard") and "live_pair" in query:
+                    if query != {"live_pair": ["1"]}:
+                        raise ValueError("invalid live pair query")
+                    selected_pair = _ordinary_live_pair_action(provider)
+                    if selected_pair is None:
+                        response = _response(501, "application/json; charset=utf-8", b'{"error":"live_pair_unsupported"}')
+                    else:
+                        payload = selected_pair()
+                        frame = payload["frame"]
+                        _validate_projection(frame["net"])
+                        try:
+                            body = _json_body(payload)
+                        except _ResponseLimitError:
+                            # Only the actual combined serialization limit.
+                            # The already verified frame must fit its own old
+                            # limit; never read the live capture a second time.
+                            body = _json_body(frame)
+                        response = _response(200, "application/json; charset=utf-8", body)
+                else:
+                    allowed = {"cursor"} if path.endswith("dashboard") else {"before", "limit"}
+                    if set(query) - allowed or any(len(v) != 1 or not v[0].isascii() or not v[0].isdecimal() for v in query.values()):
+                        raise ValueError("invalid dashboard query")
+                    params = {k: int(v[0]) for k, v in query.items()}
+                    payload = action(**params)
+                    if path.endswith("dashboard"):
+                        _validate_projection(payload["net"])
+                    response = _response(200, "application/json; charset=utf-8", _json_body(payload))
             except (TypeError, ValueError, KeyError) as exc:
                 response = _response(400, "application/json; charset=utf-8", b'{"error":"read_failed"}')
             except (RuntimeError, OSError) as exc:
@@ -880,7 +1071,9 @@ class _ProjectionHandler(BaseHTTPRequestHandler):
             )
 
         lengths = self.headers.get_all("Content-Length", [])
-        comparison_post = (self.command == "POST" and urlsplit(raw_target).path in {
+        artifact_post = (self.command == "POST" and urlsplit(raw_target).path == "/api/registry-artifact-save"
+                         and _artifact_save_action(self.server.provider) is not None)
+        comparison_post = artifact_post or (self.command == "POST" and urlsplit(raw_target).path in {
             "/api/v2/comparison-context", "/api/material-management", "/api/material-delivery"})
         if (self.headers.get_all("Transfer-Encoding", []) or len(lengths) > 1
                 or (not comparison_post and lengths and lengths[0] != "0")):
@@ -898,6 +1091,8 @@ class _ProjectionHandler(BaseHTTPRequestHandler):
             )
 
         origin_values = self.headers.get_all("Origin", [])
+        if artifact_post and not origin_values:
+            return _error_response(403, "explicit_same_origin_required"), None
         if len(origin_values) > 1 or (
             origin_values and not _origin_matches(
                 origin_values[0], self.server.bound_address, self.server.bound_port)
@@ -941,7 +1136,14 @@ class _ProjectionHandler(BaseHTTPRequestHandler):
             return
         assert target is not None
         body = b""
-        if self.command == "POST" and urlsplit(target).path in {
+        if (self.command == "POST" and urlsplit(target).path == "/api/registry-artifact-save"
+                and _artifact_save_action(self.server.provider) is not None):
+            body = self._read_comparison_body(1024)
+            if isinstance(body, RequestResponse):
+                self.close_connection = True
+                self._send_response(body)
+                return
+        elif self.command == "POST" and urlsplit(target).path in {
                 "/api/v2/comparison-context", "/api/material-management", "/api/material-delivery"}:
             if urlsplit(target).path in {"/api/material-management", "/api/material-delivery"}:
                 from .material_management import MAX_REQUEST_BYTES
@@ -989,6 +1191,7 @@ class _ProjectionHandler(BaseHTTPRequestHandler):
             show_resources=self.server.show_resources,
             body=body,
             _begin_contribution_get=lambda: self.server._begin_contribution_get(self.request),
+            _begin_artifact_list_get=lambda: self.server._begin_artifact_list_get(self.request),
         )
         self._send_response(response)
 
@@ -1023,6 +1226,7 @@ class _ProjectionHTTPServer(ThreadingHTTPServer):
         max_connections: int = _MAX_CONNECTIONS,
         request_timeout_seconds: float = _REQUEST_TIMEOUT_SECONDS,
         contribution_request_timeout_seconds: float | None = None,
+        artifact_list_request_timeout_seconds: float | None = None,
         session_timeout_seconds: float = _SESSION_TIMEOUT_SECONDS,
     ) -> None:
         _validate_loopback(host)
@@ -1048,6 +1252,14 @@ class _ProjectionHTTPServer(ThreadingHTTPServer):
                 raise ValueError("contribution request budget must be finite and no shorter than the base budget")
             contribution_request_timeout_seconds = float(contribution_request_timeout_seconds)
         self.contribution_request_timeout_seconds = contribution_request_timeout_seconds
+        if artifact_list_request_timeout_seconds is not None:
+            if (_artifact_save_action(provider) is None
+                    or isinstance(artifact_list_request_timeout_seconds, bool)
+                    or not math.isfinite(artifact_list_request_timeout_seconds)
+                    or artifact_list_request_timeout_seconds < request_timeout_seconds):
+                raise ValueError("artifact-list budget requires opted-in Viewer and a finite budget no shorter than the base budget")
+            artifact_list_request_timeout_seconds = float(artifact_list_request_timeout_seconds)
+        self.artifact_list_request_timeout_seconds = artifact_list_request_timeout_seconds
         self.session_timeout_seconds = float(session_timeout_seconds)
         self._slots = threading.BoundedSemaphore(max_connections)
         self._requests_lock = threading.Lock()
@@ -1153,7 +1365,13 @@ class _ProjectionHTTPServer(ThreadingHTTPServer):
     def _begin_contribution_get(self, request: socket.socket) -> None:
         # The HTTP boundary and contribution selector have already passed.
         # The trusted launcher may opt in; the default preserves the base budget.
-        budget = self.contribution_request_timeout_seconds
+        self._extend_read_request_deadline(request, self.contribution_request_timeout_seconds)
+
+    def _begin_artifact_list_get(self, request: socket.socket) -> None:
+        # Reuse the existing accepted-request deadline mechanism: never reopen an expired request.
+        self._extend_read_request_deadline(request, self.artifact_list_request_timeout_seconds)
+
+    def _extend_read_request_deadline(self, request: socket.socket, budget: float | None) -> None:
         if budget is None:
             return
         with self._requests_lock:
@@ -1206,12 +1424,14 @@ def serve_projection(
     *,
     session_timeout_seconds: float = _SESSION_TIMEOUT_SECONDS,
     max_connections: int = _MAX_CONNECTIONS,
+    artifact_list_request_timeout_seconds: float | None = None,
 ) -> int:
     from cpn.rpnh.update_install import lifecycle_lease
     with lifecycle_lease():
         return _serve_projection(provider, host, port, open_browser, show_resources,
                                  session_timeout_seconds=session_timeout_seconds,
-                                 max_connections=max_connections)
+                                 max_connections=max_connections,
+                                 artifact_list_request_timeout_seconds=artifact_list_request_timeout_seconds)
 
 
 def _serve_projection(
@@ -1223,6 +1443,7 @@ def _serve_projection(
     *,
     session_timeout_seconds: float = _SESSION_TIMEOUT_SECONDS,
     max_connections: int = _MAX_CONNECTIONS,
+    artifact_list_request_timeout_seconds: float | None = None,
 ) -> int:
     """Serve on loopback for a finite session (0 explicitly stays open)."""
     _validate_loopback(host)
@@ -1231,7 +1452,8 @@ def _serve_projection(
 
     with _ProjectionHTTPServer(provider, host, port, show_resources,
                                session_timeout_seconds=session_timeout_seconds,
-                               max_connections=max_connections) as server:
+                               max_connections=max_connections,
+                               artifact_list_request_timeout_seconds=artifact_list_request_timeout_seconds) as server:
         url = f"{server.origin}/"
         print(f"PetriNet 只读查看器：{url}")
         if session_timeout_seconds:

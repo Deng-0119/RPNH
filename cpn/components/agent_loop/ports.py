@@ -128,6 +128,7 @@ class AgentLoopRegistryPort(Protocol):
         response_bytes: bytes, *,
         prior_leaf_steps: tuple[ParentOwnedDelegatedSubtaskToolStep, ...],
         idempotency_key: str,
+        managed_leaf_continuation: object | None = None, managed_leaf_batch: object | None = None,
     ) -> (ParentOwnedDelegatedSubtaskToolStep
           | ParentOwnedDelegatedSubtaskLengthReplay
           | ParentOwnedDelegatedSubtaskResult): ...

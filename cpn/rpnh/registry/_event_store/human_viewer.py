@@ -6,6 +6,8 @@ transport-action gate inside the original writer transaction.
 """
 from __future__ import annotations
 
+from .catalog_command_storage import load_command_row
+
 import json
 import re
 
@@ -329,7 +331,7 @@ def read_completion(store, db, task_id, admission, command, completion):
     if canonical_json(evidence).decode("utf-8") != boundary["consumer_evidence"]:
         raise RegistryConflict("human read evidence is not its canonical original receipt")
     tx = db.execute("SELECT * FROM transactions WHERE transaction_id=?", (boundary_row["transaction_id"],)).fetchone()
-    original_action = json.loads(tx["command_json"]).get("user_collaboration") if tx is not None else None
+    original_action = load_command_row(tx).get("user_collaboration") if tx is not None else None
     if (tx is None or tx["status"] != "committed" or original_action != {
             "kind": TRANSPORT_ACTION, "action_ref": None,
             "session_ref": binding["session_ref"], "actor": binding["actor"]}

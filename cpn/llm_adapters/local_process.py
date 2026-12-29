@@ -277,10 +277,24 @@ def _wait_status_without_reaping(
 
 
 
+def _capture_startup_diagnostic(error, output):
+    # No property access on a non-stock error subtype; original failure
+    # handling does not depend on optional diagnostic capture.
+    if output is None or type(error) is not ProcessStartError:
+        return
+    try:
+        item = error.startup_diagnostic
+        if item is not None:
+            output.append(item)
+    except BaseException:
+        pass
+
+
 def _run_bounded(
         argv: tuple[str, ...], env: Mapping[str, str], request_bytes: bytes,
         *, cwd: Path, timeout_seconds: int, max_stdout_bytes: int,
         interruption_requested: Callable[[], bool] | None = None,
+        startup_diagnostic_out: list[object] | None = None,
 ) -> tuple[int | None, bytes | None, str | None, bytes, bool]:
     if interruption_requested is not None and interruption_requested():
         return None, None, "owner_interrupted", b"", False
@@ -299,6 +313,7 @@ def _run_bounded(
     except ProcessCleanupError as error:
         raise _CleanupFailure(False) from error
     except ProcessStartError as error:
+        _capture_startup_diagnostic(error, startup_diagnostic_out)
         return None, None, error.code, b"", False
     except (OSError, ValueError):
         return None, None, "local_process_unavailable", b"", False
@@ -513,6 +528,7 @@ class LocalProcessInputPort:
                 raise LLMInputPortFailure(
                     "adapter_not_submitted", submission_state="not_submitted",
                     failure_code="local_duplicate_submission_prevented")
+            startup_diagnostic = []
             try:
                 return_code, stdout, failure, stderr_tail, request_submitted = (
                     _run_bounded(
@@ -521,11 +537,20 @@ class LocalProcessInputPort:
                     timeout_seconds=self._timeout_seconds,
                     max_stdout_bytes=min(
                         self._max_response_bytes, attempt.max_response_bytes),
-                    interruption_requested=interruption_requested))
+                    interruption_requested=interruption_requested,
+                    startup_diagnostic_out=startup_diagnostic))
             except _CleanupFailure as error:
                 return_code, stdout, failure, stderr_tail, request_submitted = (
                     None, None, "cleanup_incomplete", b"", error.request_submitted)
             detail: dict[str, object] = {}
+            if (startup_diagnostic and failure == "local_process_unavailable"
+                    and not request_submitted):
+                try:
+                    item = startup_diagnostic[0]
+                    detail["startup_diagnostic"] = {"stage": item.stage,
+                                                      "errno": item.errno}
+                except BaseException:
+                    pass
             if return_code is not None:
                 detail["exit_code"] = return_code
             stderr_excerpt = _stderr_excerpt(stderr_tail)

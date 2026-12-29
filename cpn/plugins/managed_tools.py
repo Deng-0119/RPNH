@@ -465,15 +465,77 @@ def _resource_ref_payload(ref: Any) -> dict[str, str]:
     }
 
 
-def managed_call_receipt_refs(caller_execution_ref, caller_firing_ref, call_id):
+@dataclass(frozen=True, slots=True)
+class _LeafManagedScope:
+    """Internal exact child attempt member, never a provider-selected key.
+
+    The owning delegation gateway constructs this from its real parent action,
+    prepared neutral call and registered response; it is not a tool argument.
+    """
+    parent_action_ref: Any
+    child_session_id: str
+    invocation_ref: Any
+    attempt_ref: Any
+    local_sequence: int
+    ordinal: int
+    raw_call_id: str
+
+    def document(self):
+        from cpn.rpnh.registry.strict_contracts import ref_payload
+        from cpn.rpnh.registry.models import VersionRef
+        for ref, kind in ((self.parent_action_ref, "agent_action/v2"),
+                          (self.invocation_ref, "llm_invocation_spec/v1"),
+                          (self.attempt_ref, "llm_invocation_attempt/v1")):
+            if not isinstance(ref, VersionRef) or ref.entity_type != kind:
+                raise PluginError("selected leaf lacks exact member identity")
+        from cpn.rpnh.registry.identities import TypedId
+        try:
+            parsed = TypedId.parse(self.child_session_id, expected="delegated_leaf_session")
+        except (TypeError, ValueError) as exc:
+            raise PluginError("selected leaf lacks canonical session identity") from exc
+        if (type(self.local_sequence) is not int or self.local_sequence < 0
+                or type(self.ordinal) is not int or self.ordinal < 0
+                or not isinstance(self.raw_call_id, str)
+                or not self.raw_call_id.strip() or len(self.raw_call_id) > 512):
+            raise PluginError("selected leaf lacks a bounded original call member")
+        return {"parent_action_ref": ref_payload(self.parent_action_ref),
+                "child_session_id": str(parsed),
+                "llm_invocation_ref": ref_payload(self.invocation_ref),
+                "llm_invocation_attempt_ref": ref_payload(self.attempt_ref),
+                "local_sequence": self.local_sequence, "ordinal": self.ordinal,
+                "raw_call_id": self.raw_call_id}
+
+    def member_key(self):
+        self.document()
+        # Typed IDs' value components avoid ambiguity from their kind separator.
+        return ":".join((self.parent_action_ref.version_id.value,
+                         self.child_session_id.split(":", 1)[1],
+                         self.invocation_ref.version_id.value,
+                         self.attempt_ref.version_id.value,
+                         str(self.local_sequence), str(self.ordinal)))
+
+    def worker_id(self):
+        # A leaf member is scoped by the neutral attempt, never by caller raw ID.
+        return "delegated-leaf:" + self.member_key()
+
+
+def managed_call_receipt_refs(caller_execution_ref, caller_firing_ref, call_id,
+                              *, _leaf_scope=None):
     """Original receipt identities, also used to verify settled projections.
 
     This pure identity calculation grants no execution or read permission.
     """
     from cpn.rpnh.registry.publication import _stable_id
     from cpn.rpnh.registry.resources import ResourceVersionRef
-    key = (f"managed-plugin:{caller_execution_ref.version_id}:"
-           f"{caller_firing_ref.version_id}:{call_id}")
+    if _leaf_scope is None:
+        key = (f"managed-plugin:{caller_execution_ref.version_id}:"
+               f"{caller_firing_ref.version_id}:{call_id}")
+    else:
+        if type(_leaf_scope) is not _LeafManagedScope or call_id != _leaf_scope.worker_id():
+            raise PluginError("selected leaf receipt lacks exact internal member")
+        # Separate domain even if an ordinary provider chooses the same raw text.
+        key = (f"managed-plugin-leaf:{caller_execution_ref.version_id}:"
+               f"{caller_firing_ref.version_id}:{_leaf_scope.member_key()}")
     logical = _stable_id("resource", key)
     return key, {
         phase: ResourceVersionRef(logical, _stable_id("resource_version", key, phase))
@@ -557,6 +619,7 @@ class _ActiveManagedInvocation:
     arguments: Any = None
     refs: Any = None
     call_id: str = ""
+    leaf_scope: _LeafManagedScope | None = None
 
 
 @dataclass
@@ -565,6 +628,18 @@ class _ManagedInvocationCoordinator:
     # original Registry/PN checks remain the authority for admission.
     lock: Any = field(default_factory=RLock)
     calls: dict[tuple[int, str], _ActiveManagedInvocation] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _SelectedPreclaimSource:
+    # Attached only to the actual original direct-gate exception. No general
+    # exception-code recognition, persistent journal, or caller-supplied grant.
+    token: object
+    error: BaseException
+    member_scope: tuple
+    receipt_key: str
+    receipt_material: bytes
+    code: str
 
 
 class ManagedPluginInvocationService:
@@ -637,6 +712,7 @@ class ManagedPluginInvocationService:
                     or plugin.environment):
                 raise PluginError("account tools require versioned bindings and no ambient environment")
         self.account_resolvers = MappingProxyType(resolvers)
+        self._selected_preclaim_token = object()
 
     def _enter_active_call(self, key: str):
         active_key = (id(self.core), key)
@@ -715,7 +791,7 @@ class ManagedPluginInvocationService:
         return execution
 
     def _call_material(self, execution: Any, declaration: ManagedToolDeclaration,
-                       call_id: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+                       call_id: str, arguments: Mapping[str, Any], *, leaf_scope=None) -> dict[str, Any]:
         from cpn.rpnh.registry.strict_contracts import ref_payload
         context = execution.operation.canonical.context
         return {
@@ -729,6 +805,7 @@ class ManagedPluginInvocationService:
             "caller_firing_ref": ref_payload(
                 execution.operation.firing.transition_firing_ref),
             "call_id": call_id,
+            **({"leaf_scope": leaf_scope.document()} if leaf_scope is not None else {}),
             "registration": {
                 "key": declaration.registration_key,
                 "identity": json_copy(declaration.identity),
@@ -745,9 +822,10 @@ class ManagedPluginInvocationService:
             "producer_invocation_ref": ref_payload(context.invocation_ref),
         }
 
-    def _refs(self, execution: Any, call_id: str):
+    def _refs(self, execution: Any, call_id: str, *, leaf_scope=None):
         return managed_call_receipt_refs(execution.operation_execution_lease_ref,
-            execution.operation.firing.transition_firing_ref, call_id)
+            execution.operation.firing.transition_firing_ref, call_id,
+            _leaf_scope=leaf_scope)
 
     def _read_receipt(self, execution: Any, key: str, ref: Any,
                       phase: str) -> dict[str, Any] | None:
@@ -837,9 +915,9 @@ class ManagedPluginInvocationService:
 
     def _existing(self, execution: Any, declaration: ManagedToolDeclaration,
                   call_id: str, arguments: Mapping[str, Any], key: str,
-                  refs: Mapping[str, Any]) -> Mapping[str, Any] | None:
+                  refs: Mapping[str, Any], *, leaf_scope=None) -> Mapping[str, Any] | None:
         expected = self._call_material(
-            execution, declaration, call_id, arguments)
+            execution, declaration, call_id, arguments, leaf_scope=leaf_scope)
         started = self._read_receipt(
             execution, key, refs["started"], "started")
         returned = self._read_receipt(
@@ -928,7 +1006,7 @@ class ManagedPluginInvocationService:
             error_code = "managed_terminal_observation_missing"
             self._terminal(
                 execution, declaration, call_id, arguments, key, refs,
-                "outcome_unknown", error_code=error_code)
+                "outcome_unknown", leaf_scope=leaf_scope, error_code=error_code)
             raise ManagedPluginInvocationReconciliationRequired(
                 "managed invocation outcome requires reconciliation",
                 evidence=self._failure_result(
@@ -940,12 +1018,12 @@ class ManagedPluginInvocationService:
 
     def _claim(self, execution: Any, declaration: ManagedToolDeclaration,
                call_id: str, arguments: Mapping[str, Any], key: str,
-               refs: Mapping[str, Any]) -> bool:
+               refs: Mapping[str, Any], *, leaf_scope=None) -> bool:
         from cpn.rpnh.registry.event_store import RegistryConflict
         from cpn.rpnh.registry.identities import new_id
         from datetime import datetime, timezone
         document = {
-            **self._call_material(execution, declaration, call_id, arguments),
+            **self._call_material(execution, declaration, call_id, arguments, leaf_scope=leaf_scope),
             "state": "started",
             **({} if declaration.protocol_version == "v1" else {
                 "admitted_at_utc": datetime.now(timezone.utc).isoformat(
@@ -989,14 +1067,14 @@ class ManagedPluginInvocationService:
 
     def _terminal(self, execution: Any, declaration: ManagedToolDeclaration,
                   call_id: str, arguments: Mapping[str, Any], key: str,
-                  refs: Mapping[str, Any], phase: str, **value: Any) -> None:
+                  refs: Mapping[str, Any], phase: str, *, leaf_scope=None, **value: Any) -> None:
         started = self._read_receipt(
             execution, key, refs["started"], "started")
         if started is None:
             raise ManagedPluginInvocationConflict(
                 "managed terminal observation lacks its admission receipt")
         document = {
-            **self._call_material(execution, declaration, call_id, arguments),
+            **self._call_material(execution, declaration, call_id, arguments, leaf_scope=leaf_scope),
             "state": phase,
             "started_receipt_ref": _resource_ref_payload(refs["started"]),
             **({} if declaration.protocol_version == "v1" else {
@@ -1059,11 +1137,89 @@ class ManagedPluginInvocationService:
                 allowed_effects: tuple[str, ...] | None = None,
                 scheduling_policy=None
                 ) -> PreparedManagedInvocation | ManagedInvocationObservation:
-        """Owner-only admission, called only after a worker slot is reserved.
+        """Owner-only admission, called only after a worker slot is reserved."""
+        return self._prepare(name, execution=execution, call_id=call_id,
+                             arguments=arguments, registration_key=registration_key,
+                             allowed_effects=allowed_effects, scheduling_policy=scheduling_policy)
 
-        An observer receives the same Future immediately. No wait or worker
-        execution occurs here. Receipt identity deliberately excludes turn ID.
+    def _prepare_selected_owner_member(self, name, *, execution, call_id, arguments,
+                                       registration_key, allowed_effects, scheduling_policy,
+                                       member_scope):
+        # This private entry is used after the original normal selected
+        # gateway has established the exact stored turn and actual member.
+        return self._prepare(name, execution=execution, call_id=call_id,
+                             arguments=arguments, registration_key=registration_key,
+                             allowed_effects=allowed_effects, scheduling_policy=scheduling_policy,
+                             selected_member_scope=member_scope)
+
+    def _prepare_leaf_member(self, name, *, execution, arguments, registration_key,
+                             leaf_scope):
+        # The caller is the exact owner delegation gateway, after raw member
+        # and registered binding checks. No public prepare signature changes.
+        if type(leaf_scope) is not _LeafManagedScope:
+            raise PluginError("selected leaf managed member requires its exact scope")
+        return self._prepare(name, execution=execution,
+            call_id=leaf_scope.worker_id(), arguments=arguments,
+            registration_key=registration_key, allowed_effects=("pure", "external_read"),
+            leaf_scope=leaf_scope)
+
+    def _preclaim_error(self, code, member_scope, key, material):
+        from .account_credentials import AccountCredentialError
+        error = AccountCredentialError(code)
+        if member_scope is not None:
+            error._selected_preclaim_source = _SelectedPreclaimSource(
+                self._selected_preclaim_token, error, member_scope, key, material, code)
+        return error
+
+    def _has_selected_preclaim_source(self, error, member_scope):
+        source = getattr(error, "_selected_preclaim_source", None)
+        return (type(source) is _SelectedPreclaimSource
+                and source.token is self._selected_preclaim_token
+                and source.error is error and source.member_scope == member_scope)
+
+    def _observe_selected_stopped_or_preclaim_member(
+            self, execution, declaration, call_id, arguments, member_scope, *, preclaim_error=None):
+        """Observe the exact existing receipt, never admit/reissue a worker.
+
+        This is only the existing owner-local actual selected outcome path.
+        The caller already performed its original binding, schema and policy
+        checks. A stopped member did not run prepare, so this current actual
+        service authorization is necessary for receipt observation.
         """
+        source = None
+        if preclaim_error is not None:
+            if not self._has_selected_preclaim_source(preclaim_error, member_scope):
+                raise PluginError("selected managed preclaim source is not established")
+            source = preclaim_error._selected_preclaim_source
+            # One corresponding actual outcome only, not the next turn or a
+            # subsequent invocation with the same receipt key.
+            del preclaim_error._selected_preclaim_source
+        execution = self._authorize(execution, declaration)
+        key, refs = self._refs(execution, call_id)
+        with self._active_lock:
+            active = self._active_calls.get((id(self.core), key))
+            if active is not None or source is not None:
+                material = canonical(self._call_material(execution, declaration, call_id, arguments))
+                if source is not None and (source.receipt_key != key or source.receipt_material != material):
+                    raise ManagedPluginInvocationConflict(
+                        "selected preclaim source differs from exact current call material")
+                if active is not None:
+                    if active.material != material:
+                        raise ManagedPluginInvocationConflict(
+                            "managed call id was reused with different tool or arguments")
+                    # No wait and no _existing on an active owner: that helper
+                    # may publish an outcome-unknown for an inactive started claim.
+                    raise PluginError("selected managed receipt observation not established while owner is active")
+            result = self._existing(execution, declaration, call_id, arguments, key, refs)
+        return result, None if source is None else source.code
+
+    def _prepare(self, name: str, *, execution: Any, call_id: str,
+                 arguments: Mapping[str, Any], registration_key: str | None = None,
+                 allowed_effects: tuple[str, ...] | None = None,
+                 scheduling_policy=None, selected_member_scope=None, leaf_scope=None
+                 ) -> PreparedManagedInvocation | ManagedInvocationObservation:
+        # An observer receives the same Future immediately. No wait or worker
+        # execution occurs here. Receipt identity deliberately excludes turn ID.
         declaration, plugin, operation, arguments = self.validate_arguments(
             name, arguments, registration_key=registration_key)
         if (not isinstance(call_id, str) or not call_id.strip()
@@ -1077,9 +1233,9 @@ class ManagedPluginInvocationService:
         if allowed_effects is not None and declaration.effect not in allowed_effects:
             raise PluginError("managed effect is outside the scheduler policy")
         execution = self._authorize(execution, declaration)
-        key, refs = self._refs(execution, call_id)
+        key, refs = self._refs(execution, call_id, leaf_scope=leaf_scope)
         material = canonical(self._call_material(
-            execution, declaration, call_id, arguments))
+            execution, declaration, call_id, arguments, leaf_scope=leaf_scope))
         with self._active_lock:
             active, owns_call = self._enter_active_call(key)
             if not owns_call:
@@ -1092,7 +1248,7 @@ class ManagedPluginInvocationService:
                 if self.core.event_store.object_row(
                         refs["started"].resource_version_id) is not None:
                     result = self._existing(
-                        execution, declaration, call_id, arguments, key, refs)
+                        execution, declaration, call_id, arguments, key, refs, leaf_scope=leaf_scope)
                     active.future.set_result(result)
                     self._leave_active_call(key, active)
                     return ManagedInvocationObservation(active.future)
@@ -1100,17 +1256,16 @@ class ManagedPluginInvocationService:
                 resolver = self.account_resolvers.get(name)
                 requirement = operation.account_requirement
                 if requirement is not None:
-                    from .account_credentials import AccountCredentialError
                     # A terminal receipt has already been handled above. Only
                     # a new claim requires this declared account association;
                     # the original resolver still checks current use at dispatch.
                     if plugin.environment:
-                        raise AccountCredentialError("account_environment_rejected")
+                        raise self._preclaim_error("account_environment_rejected", selected_member_scope, key, material)
                     if resolver is None:
-                        raise AccountCredentialError("account_required")
+                        raise self._preclaim_error("account_required", selected_member_scope, key, material)
                     if (resolver.selection.service_id != requirement["service_id"]
                             or resolver.selection.slot != requirement["slot"]):
-                        raise AccountCredentialError("account_requirement_mismatch")
+                        raise self._preclaim_error("account_requirement_mismatch", selected_member_scope, key, material)
                 selection = scope = None
                 if resolver is not None:
                     from .account_credentials import _account_scope_from_authorized
@@ -1126,9 +1281,9 @@ class ManagedPluginInvocationService:
                         account_scope=scope.to_dict())
                 packet = pickle.dumps(worker_packet)
                 if not self._claim(
-                        execution, declaration, call_id, arguments, key, refs):
+                        execution, declaration, call_id, arguments, key, refs, leaf_scope=leaf_scope):
                     result = self._existing(
-                        execution, declaration, call_id, arguments, key, refs)
+                        execution, declaration, call_id, arguments, key, refs, leaf_scope=leaf_scope)
                     active.future.set_result(result)
                     self._leave_active_call(key, active)
                     return ManagedInvocationObservation(active.future)
@@ -1145,6 +1300,7 @@ class ManagedPluginInvocationService:
                 active.arguments = arguments
                 active.refs = refs
                 active.call_id = call_id
+                active.leaf_scope = leaf_scope
                 return prepared
             except BaseException as exc:
                 active.future.set_exception(exc)
@@ -1154,14 +1310,16 @@ class ManagedPluginInvocationService:
     def _check_reconciliation_block(self, execution, key):
         # The durable unknown blocks NEW calls in the same operation, including
         # after service/process reconstruction. Existing terminal replay is safe.
-        prefix = (f"managed-plugin:{execution.operation_execution_lease_ref.version_id}:"
-                  f"{execution.operation.firing.transition_firing_ref.version_id}:")
+        prefixes = tuple(
+            f"{family}:{execution.operation_execution_lease_ref.version_id}:"
+            f"{execution.operation.firing.transition_firing_ref.version_id}:"
+            for family in ("managed-plugin", "managed-plugin-leaf"))
         started_keys, terminal_keys = set(), set()
         for row in self.core.event_store.object_rows_by_type("resource_version/v1"):
             metadata = json.loads(row["metadata_json"])
             descriptors = metadata.get("descriptors", {})
             receipt_key = str(descriptors.get("managed_plugin_call", ""))
-            if not receipt_key.startswith(prefix):
+            if not receipt_key.startswith(prefixes):
                 continue
             phase = descriptors.get("phase")
             if phase == "outcome_unknown":
@@ -1190,7 +1348,7 @@ class ManagedPluginInvocationService:
                 declaration = active.declaration
                 execution = self._authorize(active.execution, declaration)
                 material = canonical(self._call_material(
-                    execution, declaration, active.call_id, active.arguments))
+                    execution, declaration, active.call_id, active.arguments, leaf_scope=active.leaf_scope))
                 if material != prepared.receipt_material:
                     raise ManagedPluginInvocationConflict("finish receipt identity changed")
                 started = self._read_receipt(
@@ -1224,7 +1382,7 @@ class ManagedPluginInvocationService:
                 self._terminal(
                     execution, declaration, active.call_id, active.arguments,
                     prepared.receipt_key, active.refs, phase,
-                    **({"output": output} if code is None else {
+                    leaf_scope=active.leaf_scope, **({"output": output} if code is None else {
                         "error_code": code,
                         **({} if completion.protocol_code is None else {
                             "protocol_code": completion.protocol_code}),
@@ -1232,7 +1390,7 @@ class ManagedPluginInvocationService:
                 # Reuse the exact durable replay parser for success and failure.
                 result = self._existing(
                     execution, declaration, active.call_id, active.arguments,
-                    prepared.receipt_key, active.refs)
+                    prepared.receipt_key, active.refs, leaf_scope=active.leaf_scope)
                 active.future.set_result(result)
                 return result
             except BaseException as exc:

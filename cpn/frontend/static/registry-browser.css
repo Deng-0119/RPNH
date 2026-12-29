@@ -37,3 +37,11 @@
 .position-audit{margin:1rem 0;padding:.8rem;border-left:3px solid #6480a8;background:#f1f5fa}
 .position-audit h4{margin:0 0 .5rem;overflow-wrap:anywhere}.position-audit p{overflow-wrap:anywhere}
 .registry-positions pre{max-height:24rem;overflow:auto}.registry-positions .pagination{justify-content:flex-start}
+
+.literal-save{display:flex;flex-wrap:wrap;align-items:end;gap:.4rem .65rem;border-left:3px solid #6480a8;background:#f7f9fc;padding:.6rem .75rem;margin:.2rem 0;width:100%}
+.literal-save p{margin:0;width:100%;font-size:.82rem;line-height:1.45;color:#475467;overflow-wrap:anywhere}
+.literal-save label{display:grid;font-size:.82rem;gap:.25rem;max-width:100%}
+.literal-save input{max-width:100%;min-width:0;width:14rem}
+.literal-save button{margin:0;white-space:normal}
+#material-mode{margin:.4rem 0}
+@media(max-width:750px){.literal-save label,.literal-save input,.literal-save button{width:100%}}

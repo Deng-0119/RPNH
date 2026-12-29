@@ -1038,6 +1038,184 @@ def validate_fresh_reference_resource(
         raise RegistryConflict(
             "fresh resource exact predecessors differ from relations")
 
+def _selected_message_publication_keys(store, objects, transaction_key):
+    """Bind one ordinary frontend message to its exact same-batch result."""
+    from ....stable_frontend_messages import (
+        CONTEXT_DESCRIPTOR, _reference_shape, native_message_id)
+    from ..material_control import control_body
+
+    def require(ok):
+        if not ok:
+            raise facade.RegistryConflict("invalid selected frontend message pair")
+
+    require(len(objects) == 2)
+    message, result = objects
+    m, r = (control_body(store, item) for item in objects)
+    descriptors = message.metadata.get("descriptors", {})
+    encoded = descriptors.get(CONTEXT_DESCRIPTOR) if isinstance(descriptors, Mapping) else None
+    if type(encoded) is not str:
+        raise facade.RegistryConflict("invalid selected frontend message context")
+    try:
+        reference = _reference_shape(json.loads(encoded))
+        canonical = canonical_json(reference).decode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise facade.RegistryConflict("invalid selected frontend message context") from exc
+    require(canonical == encoded)
+    identity = native_message_id(reference["session"], reference["request_id"])
+    require(transaction_key == f"owner:{identity}:result:submission")
+    mr = {"entity_type": "resource_version/v1", "logical_id": str(message.logical_id),
+          "version_id": str(message.version_id)}
+    for item, body, kind, parent in (
+            (message, m, "message", reference["original_input_ref"]),
+            (result, r, "result", mr)):
+        md = item.metadata
+        require(md["descriptors"] == {"command_id": identity, "owner_control_kind": kind,
+                                      CONTEXT_DESCRIPTOR: encoded}
+                and md["task_ref"] == reference["task_ref"]
+                and md["producer_ref"] == md["lifetime_ref"] == reference["bootstrap_ref"]
+                and md["reference_provenance"]["derived_from_refs"] == [parent]
+                and body["source"] == reference["principal_ref"]
+                and body["lineage"] == [parent])
+    require(m["target"] == r["target"] and m["target"]
+            and set(m["data"]) == {"body"} and type(m["data"]["body"]) is str
+            and r["data"].get("status") in {"QUEUED", "TARGET_DELETED", "TARGET_UNRECEIVABLE"}
+            and r["data"] == {"status": r["data"]["status"], "message_ref": mr})
+    # The existing validator still verifies both allocated identities and all
+    # metadata, exact ancestry, publication events and strong relations.
+    return {str(message.version_id): (f"owner:{identity}:message:", None)}
+
+
+def _typed_message_publication_keys(context):
+    """Close one ordinary typed OwnerControl acceptance over exactly four members."""
+    from ..material_control import control_body, canonical_rows, row_ref, reference
+    from ..collaboration_descriptors import (
+        descriptor_store, exact_prepared, exact_descriptor, readable_payload,
+    )
+
+    store, db, task_id = context.event_store, context.db, context.task_id
+    objects = context.objects
+    obj_store = descriptor_store(store)
+    def require(ok):
+        if not ok:
+            raise facade.RegistryConflict("invalid typed owner message atomic closure")
+
+    require(len(objects) == 4 and all(item.object_type == "resource_version/v1" for item in objects)
+            and context.task_round_id is None and context.net_instance_id is None)
+    typed, message, marker, result = objects
+    m, r, z = (control_body(store, item) for item in (message, marker, result))
+    identity = m["command_id"]
+    def resource_ref(item):
+        return {"entity_type": "resource_version/v1", "logical_id": str(item.logical_id),
+                "version_id": str(item.version_id)}
+    tr, mr = resource_ref(typed), resource_ref(message)
+    declaration = m["data"].get("input_revision")
+    require(m["kind"] == "message" and r["kind"] == "input_revision" and z["kind"] == "result"
+            and context.idempotency_key == f"owner:{identity}:result:submission"
+            and type(m["target"]) is str and bool(m["target"])
+            and set(m["data"]) == {"body", "input_revision"} and type(m["data"]["body"]) is str
+            and isinstance(declaration, dict) and set(declaration) == {"schema_id", "value", "summary"}
+            and type(declaration["schema_id"]) is str and type(declaration["summary"]) is str)
+
+    # Same original BEGIN IMMEDIATE and exact persisted native authority.
+    # The candidate bodies must not define their own task, Owner or genesis.
+    def locator(name, kind):
+        row = db.execute("SELECT value FROM registry_meta WHERE key=?", (name,)).fetchone()
+        require(row is not None)
+        ref = reference(json.loads(row["value"]), kind)
+        return ref, exact_descriptor(db, obj_store, task_id, ref)
+
+    task_ref, _ = locator("task_ref", "task/v1")
+    bootstrap, _ = locator("bootstrap_command_ref", "bootstrap_command/v1")
+    run_ref, _ = locator("native_run_ref", "native_run_identity/v1")
+    rows = canonical_rows(store, db, task_id, object_type="run_execution_authority/v1")
+    require(bool(rows) and len({v["logical_id"] for v in rows}) == 1)
+    run = exact_descriptor(db, obj_store, task_id, row_ref(rows[-1]))
+    require(run["task_ref"] == task_ref and run["run_ref"] == run_ref)
+    checkpoint = exact_descriptor(db, obj_store, task_id, run["latest_checkpoint_ref"])
+    net = exact_descriptor(db, obj_store, task_id, checkpoint["net_instance_ref"])
+    root = exact_descriptor(db, obj_store, task_id, net["team_design_root_ref"])
+    principal = reference(root["owner_principal_ref"], "principal/v1")
+    exact_descriptor(db, obj_store, task_id, principal)
+
+    # Original same-run immutable genesis relation, canonical at this exact
+    # cut. Repeated retained authority versions may cite the same original.
+    predicate = store._canonical_member_sql(member_kind="relation",
+        member_identity_sql="r.relation_id", published_event_sql="e.ordinal")
+    upper = context.canonical_upper
+    genesis_rows = db.execute(
+        "SELECT r.target_json,r.strength FROM relations r JOIN events e "
+        "ON e.event_id=r.published_event_id WHERE " + predicate
+        + " AND e.task_id=? AND r.relation_type='derived_from'"
+        + " AND json_extract(r.metadata_json,'$.authority_role')='immutable_genesis'"
+        + " AND json_extract(r.source_json,'$.entity_type')='run_execution_authority/v1'"
+        + " AND json_extract(r.source_json,'$.entity_id')=?",
+        (*((upper,) * 4), str(task_id), rows[-1]["logical_id"])).fetchall()
+    require(bool(genesis_rows) and all(v["strength"] == "strong" for v in genesis_rows))
+    originals = set()
+    for v in genesis_rows:
+        edge = json.loads(v["target_json"])
+        originals.add(canonical_json(reference({
+            "entity_type": edge["entity_type"], "logical_id": edge["entity_id"],
+            "version_id": edge["version_id"]}, "resource_version/v1")))
+    require(len(originals) == 1)
+    original = json.loads(next(iter(originals)))
+    exact_prepared(db, obj_store, task_id, original)
+
+    # Existing current_input() semantics: last canonical original Owner
+    # revision, otherwise immutable genesis. Only candidate marker records
+    # in this task are needed; no unrelated registered bodies are opened.
+    prior = original
+    markers = canonical_rows(store, db, task_id,
+        conditions=" AND json_extract(o.metadata_json,'$.content_schema_ref')=?"
+                   " AND json_extract(o.metadata_json,'$.descriptors.owner_control_kind')='input_revision'",
+        parameters=("rpnh/owner_control/v1",))
+    for recorded in reversed(markers):
+        prepared = exact_prepared(db, obj_store, task_id, row_ref(recorded))
+        if prepared.metadata.get("task_ref") != task_ref:
+            continue
+        body = control_body(store, prepared)
+        if body["kind"] == "input_revision" and body["source"] == principal:
+            prior = reference(body["data"]["input_authority_ref"], "resource_version/v1")
+            exact_prepared(db, obj_store, task_id, prior)
+            break
+
+    def ancestry(refs):
+        return sorted({canonical_json(v): v for v in refs}.values(), key=canonical_json)
+    for item in objects:
+        md = item.metadata
+        require(md.get("task_ref") == task_ref and md.get("branch_id") == context.branch_id
+                and md.get("producer_ref") == md.get("lifetime_ref") == bootstrap
+                and md.get("origin_kind") == "private_system"
+                and md.get("round_ref") is None and md.get("net_ref") is None
+                and item.producer_invocation_id is None)
+    md = typed.metadata
+    require(md.get("descriptors") == {"owner_input_command_id": f"{identity}:input"}
+            and md.get("content_schema_ref") == declaration["schema_id"]
+            and md.get("summary") == declaration["summary"]
+            and readable_payload(obj_store, typed, media_type="application/json")
+                == canonical_json(declaration["value"])
+            and md["reference_provenance"]["derived_from_refs"] == ancestry([prior, original]))
+    for item, body, kind, lineage in (
+            (message, m, "message", [original]),
+            (marker, r, "input_revision", [mr, tr, original]),
+            (result, z, "result", [mr])):
+        require(item.metadata["descriptors"] == {"owner_control_kind": kind, "command_id": identity}
+                and body["kind"] == kind and body["source"] == principal
+                and body["command_id"] == identity and body["target"] == m["target"]
+                and body["lineage"] == lineage
+                and item.metadata["reference_provenance"]["derived_from_refs"] == ancestry(lineage))
+    require(r["data"] == {"input_authority_ref": tr, "message_ref": mr}
+            and z["data"].get("status") in {"QUEUED", "TARGET_DELETED", "TARGET_UNRECEIVABLE"}
+            and z["data"] == {"status": z["data"]["status"], "message_ref": mr})
+    # Specific validated members use their *original* publication keys.
+    # The result still uses the ordinary transaction idempotency key. The
+    # existing bootstrap validator subsequently checks every member's exact
+    # ID, frozen schema authority, publication, producer and strong relations.
+    return {str(typed.version_id): (f"{identity}:input", None),
+            str(message.version_id): (f"owner:{identity}:message:", None),
+            str(marker.version_id): (f"owner:{identity}:input_revision:", None)}
+
+
 def validate_resource_objects(context):
     branch_id = context.branch_id
     event_store = context.event_store
@@ -1089,6 +1267,21 @@ def validate_resource_objects(context):
     material_publications.update(validate_material_results(
         event_store, context.db, task_id=task_id, objects=objects, events=events,
         idempotency_key=idempotency_key))
+    if (idempotency_key.startswith("owner:rpnh:frontend-message:v1:")
+            and idempotency_key.endswith(":result:submission")
+            and any("selected_frontend_message_context" in item.metadata.get("descriptors", {})
+                    for item in objects if item.object_type == "resource_version/v1")):
+        material_publications.update(_selected_message_publication_keys(
+            event_store, objects, idempotency_key))
+    if (idempotency_key.startswith("owner:") and idempotency_key.endswith(":result:submission")
+            and any("owner_input_command_id" in item.metadata.get("descriptors", {})
+                    for item in objects if item.object_type == "resource_version/v1")
+            and any(item.metadata.get("descriptors", {}).get("owner_control_kind") == "input_revision"
+                    for item in objects if item.object_type == "resource_version/v1")):
+        typed_publications = _typed_message_publication_keys(context)
+        if {str(item.version_id) for item in objects} & set(material_publications):
+            raise RegistryConflict("typed owner message publication keys conflict with another closure")
+        material_publications.update(typed_publications)
     validate_fresh_bootstrap_reference_resource = partial(
         globals()["validate_fresh_bootstrap_reference_resource"], context,
         material_publications=material_publications)

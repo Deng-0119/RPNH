@@ -12,6 +12,7 @@ import tomllib
 from cpn.llm_adapters import load_llm_execution_selection
 
 from .agent_tasks import AgentStage, AgentTaskSpec
+from .independent_agent_profile import IndependentAgentProfile
 from .main_session import MainSession
 from .session_access import MainSessionOwnerLease, inspect_main_session_root
 from .task_control import (
@@ -79,6 +80,22 @@ class ScheduledRole:
         return cls(raw["name"], AgentStage("worker", raw["instruction"]))
 
 
+ORDINARY_SELECTED_PROFILE = "ordinary-selected-profile-v1"
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedOrdinaryRole:
+    name: str
+    profile_path: Path
+
+    def load(self):
+        # The manifest selects one canonical member, not whatever a later
+        # symlink might name. Reading the role/Skill is deferred until use.
+        if self.profile_path.resolve(strict=True) != self.profile_path:
+            raise ValueError("selected AgentTask profile path changed before use")
+        return IndependentAgentProfile.load(self.profile_path, expected_name=self.name)
+
+
 def read_plan(path):
     with path.open("rb") as stream:
         plan = tomllib.load(stream)
@@ -86,7 +103,10 @@ def read_plan(path):
         raise ValueError("plan needs [schedule] and [agent]")
     schedule = Schedule.from_document(plan["schedule"])
     agent = plan["agent"]
-    if set(agent) != {"profile", "name", "prompt"}:
+    fields = {"profile", "name", "prompt"}
+    selected = set(agent) == fields | {"capability_contract"}
+    if set(agent) != fields and (
+            not selected or agent["capability_contract"] != ORDINARY_SELECTED_PROFILE):
         raise ValueError("select a named AgentTask profile and prompt")
     if not isinstance(agent["profile"], str) or not isinstance(agent["prompt"], str) or not agent["prompt"].strip():
         raise ValueError("plan needs a profile path and nonempty prompt")
@@ -94,6 +114,11 @@ def read_plan(path):
     profile_path = (path.parent / relative).resolve(strict=True)
     if relative.is_absolute() or not profile_path.is_relative_to(path.parent):
         raise ValueError("profile must stay inside the manifest directory")
+    if selected:
+        name = agent["name"]
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name):
+            raise ValueError("profile name must be a lowercase identifier")
+        return schedule, SelectedOrdinaryRole(name, profile_path), agent["prompt"]
     profile = ScheduledRole.load(profile_path)
     if profile.name != agent["name"]:
         raise ValueError("Agent name does not match selected profile")
@@ -131,18 +156,27 @@ def _scheduled_spec(session, role, prompt, run, schedule, slot, socket):
     if any(settings.get(key) is not None for key in
            ("managed_accounts", "managed_account_provider", "tool_program_policy")):
         raise ValueError("scheduled role does not support account or tool-program settings")
-    # This public baseline supports an explicit zero-managed-tool role only.
-    # Other owner-authorized execution/runtime settings still follow MainSession.
-    settings.pop("managed_bindings", None)
-    settings.pop("managed_tool_policy", None)
-    return AgentTaskSpec(
-        **settings, run_dir=run, prompt=prompt, stages=(role.stage,),
+    skill_options = {}
+    if isinstance(role, SelectedOrdinaryRole):
+        role = role.load()
+        settings = role.narrow_settings(settings)
+        skill_options["selected_skill_text"] = role.skill_text
+    else:
+        # The default retains the original explicit zero-managed-tool role.
+        settings.pop("managed_bindings", None)
+        settings.pop("managed_tool_policy", None)
+    spec = AgentTaskSpec(
+        **settings, **skill_options, run_dir=run, prompt=prompt, stages=(role.stage,),
         execution_config_path=session.execution_config_path, owner_socket_path=socket,
         max_attempts_per_stage=runtime.max_turns_per_node,
         max_parallel_nodes=runtime.max_parallel_nodes,
         owner_statement=f"RPNH main-session authorized agent profile {role.name}\n"
                         f"[RPNH scheduled AgentTask/v1 name={schedule.name} slot_utc={slot} "
                         f"grace_seconds={schedule.grace}]")
+    if skill_options and "external_write" in spec.managed_bindings.get(
+            "worker", {}).get("admitted_effects", ()):
+        raise ValueError("scheduled selected profiles do not admit external-write tools")
+    return spec
 
 
 def invoke(root, schedule, profile, prompt, slot):

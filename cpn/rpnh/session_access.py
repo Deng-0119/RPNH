@@ -31,7 +31,9 @@ def _reject_symlink(path: Path, *, label: str) -> None:
         raise ValueError(f"{label} must not be a symlink: {path}")
 
 
-def inspect_main_session_root(candidate: Path) -> MainSessionRoot:
+def inspect_main_session_root(
+        candidate: Path, *, allow_legacy_fallback: bool = True,
+) -> MainSessionRoot:
     """Validate and return one direct, canonical MainSession root without writing.
 
     Frontend containers such as ``candidate/threads`` are not session roots and
@@ -59,8 +61,17 @@ def inspect_main_session_root(candidate: Path) -> MainSessionRoot:
     if not registry_database.is_file():
         raise ValueError("main session Registry database is missing")
     try:
-        profile = MainSession._persisted_execution_profile(root)
-        execution_config_path = MainSession._persisted_execution_config_path(root)
+        if allow_legacy_fallback:
+            # Preserve the original normal Owner-adoption path exactly.
+            profile = MainSession._persisted_execution_profile(root)
+            execution_config_path = MainSession._persisted_execution_config_path(root)
+        else:
+            # The navigation path requires a present, independently stored
+            # descriptor. One original decode; never open session_state.json.
+            profile = MainSession._persisted_execution_profile(
+                root, allow_legacy_fallback=False)
+            execution_config_path = (
+                None if profile is None else profile["execution_config_path"])
     except ValueError as exc:
         raise ValueError("main session has an invalid persisted execution profile") from exc
     if (profile is None

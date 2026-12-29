@@ -6,6 +6,8 @@ business firing, deletion authority, or background cleanup is introduced.
 """
 from __future__ import annotations
 
+from .catalog_command_storage import load_command_row
+
 import json
 
 from ..event_store import RegistryConflict
@@ -99,9 +101,9 @@ def assert_unused(store, db, task_id, input_ref):
         if body["data"].get("protocol") != COMMAND_PROTOCOL:
             continue
         command = read_accepted_material_command(store, db, task_id, ref, current=False)
-        row = db.execute("SELECT t.status,t.command_json FROM objects o JOIN transactions t "
+        row = db.execute("SELECT t.status,t.command_json,t.idempotency_key FROM objects o JOIN transactions t "
             "ON t.transaction_id=o.transaction_id WHERE o.version_id=?", (ref["version_id"],)).fetchone()
-        recorded = [o for o in json.loads(row["command_json"]).get("objects", ())
+        recorded = [o for o in load_command_row(row).get("objects", ())
             if o.get("version_id") == ref["version_id"]]
         if (row["status"] != "committed" or len(recorded) != 1
                 or recorded[0].get("metadata") != dict(item.metadata)
@@ -183,7 +185,7 @@ def read_abandonment(store, db, task_id, input_ref):
         _fail("original abandonment result is missing or ambiguous")
     item = exact_prepared(db, descriptor_store(store), task_id, row_ref(objects[0]))
     body = control_body(store, item)
-    material = json.loads(tx["command_json"])
+    material = load_command_row(tx)
     if material.get("task_round_id") is not None or material.get("net_instance_id") is not None:
         _fail("input terminal acquired a business execution scope")
     bootstrap = _checked_result(store, db, task_id, item, body, input_ref, txid, key,
@@ -257,6 +259,17 @@ def validate_action(store, db, *, task_id, transaction_id, idempotency_key,
     """Trusted HOST input action validation, including exact replay."""
     controls = [(o, control_body(store, o)) for o in objects if o.object_type == "resource_version/v1"
                 and o.metadata.get("content_schema_ref") == OWNER_SCHEMA]
+    # The original OwnerControl bodies above are already selected/decoded.
+    # This protected pending protocol is narrow and must precede generic replay.
+    if ((action is not None and action.kind == "protected_pending_adopt_retract")
+            or any(b["data"].get("protocol") == "rpnh/protected_pending_adopt_retract/v1"
+                   or "protected_pending_withdrawal_id" in o.metadata.get("descriptors", {})
+                   for o, b in controls)):
+        from .protected_pending_withdrawal import validate_action as validate_pending_withdrawal
+        return validate_pending_withdrawal(store, db, task_id=task_id,
+            transaction_id=transaction_id, idempotency_key=idempotency_key,
+            objects=objects, events=events, relations=relations, action=action,
+            existing=existing, controls=controls)
     results = [(o, b) for o, b in controls if b["data"].get("protocol") == PROTOCOL]
     if not results and (action is None or action.kind != ACTION):
         return False

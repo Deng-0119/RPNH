@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from .catalog_command_storage import (CATALOG_KEY, STATIC_CATALOG_ZLIB,
+    encode_fresh_catalog_command, load_command_row, normalize_catalog_replay_row)
+
 import json
 import sqlite3
 from dataclasses import replace
@@ -508,8 +511,9 @@ def publish_batch(event_store: "EventStore", *, task_id: TypedId, branch_id: str
                 raise RegistryConflict(
                     "firing predecessor repeats workspace authority")
         existing = db.execute(
-            "SELECT transaction_id,status,command_json FROM transactions WHERE task_id=? AND idempotency_key=?",
+            "SELECT transaction_id,status,command_json,idempotency_key FROM transactions WHERE task_id=? AND idempotency_key=?",
             (str(task_id), idempotency_key)).fetchone()
+        existing = normalize_catalog_replay_row(existing)
         from .run_inputs import validate_commit as validate_run_input
         validate_run_input(event_store, db, task_id=task_id,
             idempotency_key=idempotency_key, objects=objects, events=events,
@@ -547,7 +551,7 @@ def publish_batch(event_store: "EventStore", *, task_id: TypedId, branch_id: str
             if existing["status"] not in {"committed", "aborted"}:
                 db.rollback()
                 raise RegistryConflict("idempotency key belongs to an incomplete transaction")
-            if json.loads(existing["command_json"]) != command_material:
+            if load_command_row(existing) != command_material:
                 db.rollback()
                 raise RegistryConflict("idempotency key was reused for a different command")
             replay_roots = {
@@ -1028,12 +1032,15 @@ def publish_batch(event_store: "EventStore", *, task_id: TypedId, branch_id: str
             event_store, db, task_id=task_id, objects=objects)
 
         created = _now()
+        stored_command_json = json.dumps(command_material, sort_keys=True)
+        if (event_store._fresh_catalog_command_storage == STATIC_CATALOG_ZLIB
+                and idempotency_key == CATALOG_KEY):
+            stored_command_json = encode_fresh_catalog_command(stored_command_json, idempotency_key)
         db.execute("""INSERT INTO transactions(
                 transaction_id,task_id,status,idempotency_key,command_json,
                 writer_epoch,created_at,committed_at) VALUES(?,?,?,?,?,?,?,NULL)""",
                    (str(transaction_id), str(task_id), "prepared", idempotency_key,
-                    json.dumps(command_material, sort_keys=True),
-                    writer_epoch, created))
+                    stored_command_json, writer_epoch, created))
         new_invocations = {
             str(item.metadata.get("own_transition_firing_ref", {}).get(
                 "version_id")): item

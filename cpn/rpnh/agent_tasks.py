@@ -50,7 +50,7 @@ from cpn.rpnh.agent_workflows import (
     lower_agent_workflow_graph,
 )
 from cpn.orchestrator.runner import Orchestrator
-from cpn.rpnh.control_server import OwnerEventLoop
+from cpn.rpnh.control_server import OwnerEventLoop, RegistryGateway
 from cpn.rpnh.module import ModuleDeclaration
 from cpn.rpnh.registration import Registration
 from cpn.rpnh.resource_access import ResourceReadContract
@@ -63,6 +63,7 @@ from cpn.rpnh.registry.resources import ResourceVersionRef
 from cpn.rpnh.registry.schema_catalog import SchemaCatalog, canonical_json
 from cpn.rpnh.registry.strict_contracts import ref_payload
 from cpn.rpnh.run import OwnerInput, resume_run, start_run
+from .ordinary_selected_files import SelectedLocalTextInput
 
 
 EXECUTOR_KEY = "rpnh/default-agent/v1"
@@ -122,8 +123,19 @@ class AgentTaskSpec:
     managed_accounts: Mapping[str, Any] | None = None
     managed_account_provider: Mapping[str, Any] | None = None
     selected_skill_text: str | None = field(default=None, repr=False)
+    selected_text_inputs: tuple[SelectedLocalTextInput, ...] = field(default=(), repr=False)
+    stable_message_session: str | None = None
+    selected_reuse_ingress: Any = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        if self.stable_message_session is not None and self.selected_reuse_ingress is not None:
+            raise ValueError("selected workflow reuse and stable frontend messages require separate Worker documents")
+        if self.stable_message_session is not None:
+            from .stable_frontend_messages import session_literal
+            session_literal(self.stable_message_session)
+            if (self.registered_execution_sources or self.selected_skill_text is not None
+                    or self.selected_text_inputs):
+                raise ValueError("selected frontend messages apply to ordinary frontend agents only")
         if (self.aggregate_call_cap is not None
                 and (type(self.aggregate_call_cap) is not int
                      or self.aggregate_call_cap < 1)):
@@ -131,6 +143,30 @@ class AgentTaskSpec:
         if type(self.registered_execution_sources) is not tuple:
             raise TypeError('registered execution sources require immutable tuples')
         public = bool(self.registered_execution_sources)
+        if type(self.selected_text_inputs) is not tuple:
+            raise TypeError("selected local text requires an immutable tuple")
+        if self.selected_text_inputs:
+            if (any(type(item) is not SelectedLocalTextInput for item in self.selected_text_inputs)
+                    or len({item.label for item in self.selected_text_inputs}) != len(self.selected_text_inputs)
+                    or self.selected_skill_text is not None or self.workflow_graph is not None
+                    or public or self.managed_accounts is not None
+                    or self.managed_account_provider is not None
+                    or self.tool_program_policy is not None
+                    or len(self.stages) != 1 or self.stages[0].stage_id != "worker"):
+                raise ValueError("selected local text requires one ordinary independent Worker")
+        if self.selected_reuse_ingress is not None:
+            from .workflow_reuse_ingress import ReuseIngressSelection
+            if (type(self.selected_reuse_ingress) is not ReuseIngressSelection
+                    or self.workflow_graph is None or self.stages or public
+                    or self.selected_skill_text is not None
+                    or self.selected_text_inputs
+                    or self.plugin_configuration is not None
+                    or self.plugin_catalog_snapshot is not None or self.plugin_catalog_digest is not None
+                    or self.managed_accounts is not None or self.managed_account_provider is not None
+                    or self.managed_bindings or self.managed_tool_policy is not None
+                    or self.tool_program_policy is not None):
+                raise ValueError("selected reuse requires one ordinary graph without additional plugin sources")
+            self.selected_reuse_ingress.validate_graph(self.workflow_graph)
         if self.selected_skill_text is not None:
             from .independent_agent_profile import MAX_SELECTED_SKILL_BYTES
             if (not isinstance(self.selected_skill_text, str) or not self.selected_skill_text
@@ -370,6 +406,25 @@ class AgentTaskSpec:
             self, *, document_root: Path | None = None,
     ) -> dict[str, Any]:
         from cpn.plugins.api import json_copy
+        if self.selected_reuse_ingress is not None:
+            from .workflow_reuse_ingress import WORKER_SCHEMA
+            original = replace(self, selected_reuse_ingress=None).as_worker_document(
+                document_root=document_root)
+            return {"schema_version": WORKER_SCHEMA, "task": original,
+                    "selection": self.selected_reuse_ingress.to_document()}
+        if self.selected_text_inputs:
+            original = replace(self, selected_text_inputs=()).as_worker_document(
+                document_root=document_root)
+            return {"schema_version": "rpnh/basic_selected_text_inputs_worker_spec/v1",
+                    "task": original,
+                    "selected_text_inputs": [{"label": item.label, "text": item.text}
+                                             for item in self.selected_text_inputs]}
+        if self.stable_message_session is not None:
+            from .stable_frontend_messages import PROFILE_SCHEMA
+            original = replace(self, stable_message_session=None).as_worker_document(
+                document_root=document_root)
+            return {"schema_version": PROFILE_SCHEMA, "task": original,
+                    "session": self.stable_message_session}
         if self.selected_skill_text is not None:
             original = replace(self, selected_skill_text=None).as_worker_document(
                 document_root=document_root)
@@ -502,13 +557,54 @@ class AgentTaskSpec:
     def from_worker_document(
             cls, value: object, *, document_root: Path | None = None,
     ) -> "AgentTaskSpec":
+        if isinstance(value, Mapping) and value.get("schema_version") == "rpnh/workflow_reuse_ingress_worker_spec/v1":
+            from .workflow_reuse_ingress import WORKER_SCHEMA, ReuseIngressSelection
+            if (set(value) != {"schema_version", "task", "selection"}
+                    or not isinstance(value["task"], Mapping)
+                    or value["task"].get("schema_version") in {WORKER_SCHEMA, "rpnh/basic_skill_worker_spec/v1",
+                        "rpnh/basic_selected_text_inputs_worker_spec/v1", "rpnh/stable_frontend_message_worker_spec/v1"}):
+                raise ValueError("invalid selected workflow reuse worker document")
+            return replace(cls.from_worker_document(value["task"], document_root=document_root),
+                           selected_reuse_ingress=ReuseIngressSelection.from_document(value["selection"]))
+        if isinstance(value, Mapping) and value.get("schema_version") == "rpnh/basic_selected_text_inputs_worker_spec/v1":
+            if set(value) != {"schema_version", "task", "selected_text_inputs"}:
+                raise ValueError("invalid selected local text worker document")
+            task = value["task"]
+            items = value["selected_text_inputs"]
+            if (not isinstance(task, Mapping)
+                    or task.get("schema_version") in {
+                        "rpnh/basic_skill_worker_spec/v1",
+                        "rpnh/basic_selected_text_inputs_worker_spec/v1",
+                        "rpnh/stable_frontend_message_worker_spec/v1",
+                        "rpnh/workflow_reuse_ingress_worker_spec/v1"}
+                    or type(items) is not list or not items
+                    or any(type(item) is not dict or set(item) != {"label", "text"} for item in items)):
+                raise ValueError("invalid selected local text worker input")
+            return replace(cls.from_worker_document(task, document_root=document_root),
+                           selected_text_inputs=tuple(SelectedLocalTextInput(**item) for item in items))
+        from .stable_frontend_messages import PROFILE_SCHEMA, session_literal
+        if isinstance(value, Mapping) and value.get("schema_version") == PROFILE_SCHEMA:
+            if set(value) != {"schema_version", "task", "session"}:
+                raise ValueError("invalid selected ordinary message Worker document")
+            task = value["task"]
+            if (not isinstance(task, Mapping) or task.get("schema_version") in
+                    {PROFILE_SCHEMA, "rpnh/basic_skill_worker_spec/v1",
+                     "rpnh/basic_selected_text_inputs_worker_spec/v1", "rpnh/agent_task_spec/v13",
+                     "rpnh/workflow_reuse_ingress_worker_spec/v1"}):
+                raise ValueError("selected message Worker needs an ordinary original spec")
+            return replace(cls.from_worker_document(task, document_root=document_root),
+                           stable_message_session=session_literal(value["session"]))
         if isinstance(value, Mapping) and value.get("schema_version") == "rpnh/basic_skill_worker_spec/v1":
             if set(value) != {"schema_version", "task", "selected_skill_text"}:
                 raise ValueError("invalid selected Skill worker document")
             task = value["task"]
             text = value["selected_skill_text"]
             if (not isinstance(task, Mapping)
-                    or task.get("schema_version") == "rpnh/basic_skill_worker_spec/v1"
+                    or task.get("schema_version") in {
+                        "rpnh/basic_skill_worker_spec/v1",
+                        "rpnh/basic_selected_text_inputs_worker_spec/v1",
+                        "rpnh/stable_frontend_message_worker_spec/v1",
+                        "rpnh/workflow_reuse_ingress_worker_spec/v1"}
                     or not isinstance(text, str)):
                 raise ValueError("invalid selected Skill worker input")
             return replace(cls.from_worker_document(task, document_root=document_root),
@@ -850,17 +946,29 @@ def agent_task_catalog(plugin_catalog=None, *, registered_public=False, account_
     return catalog
 
 
+def _ordinary_default_agent_tools(*, fresh_stock_no_variable_arc: bool = False) -> tuple[str, ...]:
+    # Registry retains all original definitions. This is only the selected
+    # tools of the fixed fresh ordinary lowerers, which have no variable arc.
+    return tuple(name for name in OPTIONAL_TOOL_BINDINGS
+                 if name not in {"read_managed_output", "read_tool_program_output", "run_tool_program", "submit_candidate"}
+                 and (not fresh_stock_no_variable_arc or name != "request_resource"))
+
+
 def build_agent_task_module(
         stages: Sequence[AgentStage], *,
         max_attempts_per_stage: int | None = 12,
         managed_tools: Mapping[str, Sequence[str]] | None = None,
         managed_tool_names: Mapping[str, Sequence[str]] | None = None,
         selected_skill: bool = False,
+        selected_text_count: int = 0,
+        _fresh_stock_no_variable_arc: bool = False,
 ) -> ModuleDeclaration:
     """Build one single-agent typed Petri task.
 
     Workflows use :func:`build_agent_workflow_module`; accepting multiple
     positional stages here would recreate the deprecated serial workflow path.
+    The private fresh ordinary launcher can select the narrower applicable
+    tools. Existing generic material/rebuild callers retain the original default.
     """
     stages = tuple(stages)
     if (len(stages) != 1
@@ -874,6 +982,10 @@ def build_agent_task_module(
                  or max_attempts_per_stage < 1)):
         raise ValueError(
             "max_attempts_per_stage must be null or positive")
+
+    if (type(selected_text_count) is not int or selected_text_count < 0
+            or (selected_text_count and (selected_skill or stages[0].stage_id != "worker"))):
+        raise ValueError("selected text ports require one ordinary Worker")
 
     buckets = [{
         "bucket_id": stage.stage_id,
@@ -914,8 +1026,8 @@ def build_agent_task_module(
                 "outputs": ["result", "interrupt_return_request"],
                 "request_port": "request",
                 "tools": sorted({
-                    *(name for name in OPTIONAL_TOOL_BINDINGS
-                      if name not in {"read_managed_output", "read_tool_program_output", "run_tool_program", "submit_candidate"}),
+                    *_ordinary_default_agent_tools(
+                        fresh_stock_no_variable_arc=_fresh_stock_no_variable_arc),
                     *managed_tools.get(stage.stage_id, ()),
                 }),
                 "config": {
@@ -951,6 +1063,18 @@ def build_agent_task_module(
         component["config"]["interrupt_returns"]["interrupt_return_skill"] = "skill"
         operation["inputs"].append("skill")
         operation["outputs"].append("interrupt_return_skill")
+    for index in range(1, selected_text_count + 1):
+        component, = components
+        operation, = component["operations"]
+        port = f"material_{index}"
+        returned = f"interrupt_return_{port}"
+        component["ports"].extend((
+            {"name": port, "direction": "input", "schema": TEXT_SCHEMA},
+            {"name": returned, "direction": "output", "schema": TEXT_SCHEMA},
+        ))
+        component["config"]["interrupt_returns"][returned] = port
+        operation["inputs"].append(port)
+        operation["outputs"].append(returned)
     links = [{
         "source": {"component": left.stage_id, "port": "result"},
         "target": {"component": right.stage_id, "port": "request"},
@@ -965,6 +1089,9 @@ def build_agent_task_module(
         "entry": {
             "request": {"component": stages[0].stage_id, "port": "request"},
             **({"skill": {"component": stages[0].stage_id, "port": "skill"}} if selected_skill else {}),
+            **{f"material_{index}": {"component": stages[0].stage_id,
+                                    "port": f"material_{index}"}
+               for index in range(1, selected_text_count + 1)},
         },
         "exit": {
             "result": {"component": last.stage_id, "port": "result"},
@@ -1016,7 +1143,7 @@ def _terminal_output(owner, terminal_ref) -> tuple[object | None, object | None]
 
 
 def _validate_resumed_execution_profiles(
-        run_dir: Path, selections, *, catalog, registration=None,
+        run_dir: Path, selections, *, catalog, registration=None, verified_peer_rows=None,
 ) -> dict[str, str]:
     """Fail before dispatch if resume would change an exact provider route.
 
@@ -1043,6 +1170,7 @@ def _validate_resumed_execution_profiles(
     from cpn.rpnh.registry.resources import ResourceVersionRef
 
     transition_profiles: dict[str, str] = {}
+    peer_rows = [] if verified_peer_rows is not None else None
     for row in bindings:
         binding = json.loads(row["metadata_json"])
         node_ref = binding["node_ref"]
@@ -1115,6 +1243,12 @@ def _validate_resumed_execution_profiles(
             raise ValueError(
                 "resume execution profile changed the exact provider route for "
                 + transition_id)
+        if peer_rows is not None:
+            from cpn.llm_adapters.config import LLMExecutionSelection
+            backend = static_payloads["optional_agent_backend"]
+            policy = (backend["selection"] if type(selection) is LLMExecutionSelection
+                      and selection.adapter_kind == "external_provider" else None)
+            peer_rows.append((profile_id, backend["model"], policy))
     expected_transitions = {
         transition.name
         for transition in structure.compiled.symbolic.transitions
@@ -1123,7 +1257,52 @@ def _validate_resumed_execution_profiles(
     if set(transition_profiles) != expected_transitions:
         raise ValueError(
             "resume Registry profile authority differs from its transition inventory")
+    # A stock verified graph with any other executor is not in the first cohort.
+    if peer_rows is not None and len(expected_transitions) == len(structure.compiled.symbolic.transitions):
+        verified_peer_rows.extend(peer_rows)
     return transition_profiles
+
+
+def _selected_adapter_primary_diagnostics(runner, result) -> tuple[dict, ...]:
+    """Expose only this ordinary owner's actual selected pre-return blocks.
+
+    The generic Harness retains its original independent Result contract.
+    Its current waiting payloads are already in process; no Registry read,
+    provider audit, terminal/firing closure or new status is created here.
+    """
+    if result.stop_reason != "blocked_or_waiting":
+        return ()
+    from cpn.components.registered_operation_dispatcher import RegisteredOperationExecutionBlock
+    from cpn.rpnh.llm_contracts import (
+        _OPTIONAL_PRE_RETURN_PHASES, _OPTIONAL_PRE_RETURN_PROTOCOL_CODES,
+    )
+    waiting = getattr(getattr(runner, "executor", None), "_waiting", None)
+    if type(waiting) is not dict:
+        return ()
+    selected = []
+    for disposition in waiting.values():
+        if disposition.kind != "execution_block":
+            continue
+        payload = disposition.payload
+        if (not isinstance(payload, RegisteredOperationExecutionBlock)
+                or payload.execution is not disposition.execution
+                or payload.authority.execution is not disposition.execution):
+            continue
+        authority = payload.authority
+        if (authority.block_kind != "llm_repair"
+                or authority.boundary not in _OPTIONAL_PRE_RETURN_PHASES
+                or authority.error_code not in _OPTIONAL_PRE_RETURN_PROTOCOL_CODES
+                or authority.exact_error_ref.entity_type != "llm_invocation_attempt/v1"):
+            continue
+        selected.append({
+            "phase": _OPTIONAL_PRE_RETURN_PHASES[authority.boundary],
+            "error_code": authority.error_code,
+            "attempt_ref": ref_payload(authority.exact_error_ref),
+            "adapter_submission_state": "response_observed",
+            "canonical_response": "not_returned_by_this_call",
+            "registered_raw_and_provider_closure": "not-established",
+        })
+    return tuple(selected)
 
 
 def _execute_agent_task(
@@ -1133,12 +1312,20 @@ def _execute_agent_task(
         reopen_reason: str | None = None,
         registered_context=None,
         managed_account_resolver_factory=None,
+        _selected_route_peer_resume: bool = False,
+        _claimed_direct_user_entry: bool = False,
 ) -> dict[str, Any]:
     """Run or resume one task through the owner/Harness/AgentLoop path."""
     from cpn.update_context import reject_candidate_runtime
     reject_candidate_runtime()
     if not isinstance(spec, AgentTaskSpec):
         raise TypeError("run_agent_task requires AgentTaskSpec")
+    if type(_claimed_direct_user_entry) is not bool:
+        raise ValueError("private claimed direct user entry requires bool")
+    if _claimed_direct_user_entry:
+        from .ordinary_user_entry import eligible_direct_spec
+        if not eligible_direct_spec(spec) or reopen_command_id is not None:
+            raise ValueError("private direct entry requires the original ordinary Worker")
     if managed_account_resolver_factory is not None and not callable(managed_account_resolver_factory):
         raise TypeError("managed account resolver factory must be installed HOST code")
     if managed_account_resolver_factory is not None and not spec.managed_bindings:
@@ -1205,20 +1392,33 @@ def _execute_agent_task(
         account_plan.require_catalogs(managed_catalogs)
     registration = agent_task_registration(
         plugin_catalog, managed_catalogs.values(), account_bindings=account_plan is not None)
+    # Do not regenerate or reject the recorded catalog of a resumed/reopened
+    # task or any public registered material. The stock fresh lowerers below
+    # have no variable resource-access arc; native custom graphs are separate.
+    fresh_stock = not resume and not spec.registered_execution_sources and registered_context is None
     if spec.workflow_graph is None:
         module = build_agent_task_module(
             spec.stages, max_attempts_per_stage=spec.max_attempts_per_stage,
             managed_tools=managed_registration_keys,
             managed_tool_names=managed_visible_names,
-            selected_skill=spec.selected_skill_text is not None)
+            selected_skill=spec.selected_skill_text is not None,
+            selected_text_count=len(spec.selected_text_inputs),
+            _fresh_stock_no_variable_arc=fresh_stock)
     else:
+        if fresh_stock:
+            for node in spec.workflow_graph.nodes:
+                if (node.execution.tools is not None
+                        and "request_resource" in node.execution.tools):
+                    raise ValueError(
+                        f"stock ordinary workflow node {node.node_id!r} explicitly selects request_resource, "
+                        "but the stock ordinary workflow has no variable resource-access arc; "
+                        "select authorized declared inputs or a formal native PN configuration")
         schemas, _types = optional_agent_loop_schema_data()
         module = build_agent_workflow_module(
             spec.workflow_graph,
             executor_key=EXECUTOR_KEY,
             terminal_key=TERMINAL_KEY,
-            tools=tuple(name for name in OPTIONAL_TOOL_BINDINGS
-                        if name not in {"read_managed_output", "read_tool_program_output", "run_tool_program", "submit_candidate"}),
+            tools=_ordinary_default_agent_tools(fresh_stock_no_variable_arc=fresh_stock),
             required_schemas=(CONFIG_SCHEMA_ID, *schemas),
             max_attempts_per_node=spec.max_attempts_per_stage,
             plugin_catalog=plugin_catalog,
@@ -1247,6 +1447,12 @@ def _execute_agent_task(
         from .material_types import encode_agent_text
         entry_inputs["skill"] = OwnerInput(TEXT_SCHEMA, encode_agent_text(spec.selected_skill_text),
                                           "Explicit independent Agent Skill / SKILL.md")
+    if spec.selected_text_inputs:
+        from .material_types import encode_agent_text
+        for index, item in enumerate(spec.selected_text_inputs, start=1):
+            entry_inputs[f"material_{index}"] = OwnerInput(
+                TEXT_SCHEMA, encode_agent_text(item.text),
+                f"Explicit local text selection: {item.label}")
     if account_plan is not None:
         from cpn.plugins.account_bindings import PUBLISHER, account_binding_input
         entry_inputs[PUBLISHER] = account_binding_input(account_plan)
@@ -1263,8 +1469,10 @@ def _execute_agent_task(
     port = None
     transition_ports = {}
     resumed_transition_profiles = None
+    verified_peers = {}
     transition_profiles = None
     result = None
+    adapter_primary_diagnostics = ()
     managed_capacity = None
     try:
         host_bindings = make_optional_agent_host_bindings(
@@ -1292,6 +1500,7 @@ def _execute_agent_task(
             managed_catalogs=managed_catalogs,
             managed_tool_policy=spec.managed_tool_policy,
             tool_program_policy=spec.tool_program_policy,
+            _fresh_stock_graph_write_paths=(fresh_stock and spec.workflow_graph is not None),
         )
         if resume:
             from cpn.plugins.account_bindings import verify_account_binding_plan
@@ -1301,9 +1510,27 @@ def _execute_agent_task(
             # Validate every exact model/provider route through a read-only
             # Registry handle before resume_run acquires writer authority or
             # appends the successor run_execution_authority.
+            peer_rows = ([] if _selected_route_peer_resume is True and checkpoint_version_id is None
+                         and spec.workflow_graph is not None and not spec.registered_execution_sources
+                         and spec.plugin_configuration is None and not spec.managed_bindings
+                         and spec.managed_tool_policy is None and account_plan is None
+                         and spec.tool_program_policy is None else None)
             resumed_transition_profiles = _validate_resumed_execution_profiles(
                 destination, selections, catalog=agent_task_catalog(plugin_catalog,
-                    account_bindings=account_plan is not None), registration=registration)
+                    account_bindings=account_plan is not None), registration=registration,
+                **({} if peer_rows is None else {"verified_peer_rows": peer_rows}))
+            if peer_rows:
+                from cpn.llm_adapters._route_peer_resume import _verified_peer_profiles
+                verified_peers = _verified_peer_profiles(peer_rows)
+        resolved_ingress = None
+        if not resume and spec.selected_reuse_ingress is not None:
+            from .workflow_reuse_ingress import resolve_fresh_ingress
+            if stop_requested.is_set():
+                raise RuntimeError("selected reuse interrupted before original target bootstrap")
+            resolved_ingress = resolve_fresh_ingress(spec.selected_reuse_ingress)
+            if stop_requested.is_set():
+                raise RuntimeError("selected reuse interrupted before original target bootstrap")
+            entry_inputs["request"] = resolved_ingress.owner_input
         owner = (
             resume_run(
                 registration,
@@ -1330,8 +1557,11 @@ def _execute_agent_task(
                 model_condition=selection.input_target.model_condition,
                 owner_statement=spec.owner_statement,
                 command_id="rpnh:agent-task:fresh",
+                **({"_direct_user_entry_bootstrap": True} if _claimed_direct_user_entry else {}),
                 catalog=agent_task_catalog(plugin_catalog, account_bindings=account_plan is not None),
                 host_execution_bindings=host_bindings,
+                **({"_selected_reuse_ingress": resolved_ingress}
+                   if resolved_ingress is not None else {}),
             ))
         account_selections = {}
         if account_plan is not None:
@@ -1340,6 +1570,11 @@ def _execute_agent_task(
                 provider_selection=spec.managed_account_provider)
         socket_path = spec.owner_socket_path or destination / "owner.sock"
         socket_path.parent.mkdir(parents=True, exist_ok=True)
+        # The exact parsed, claimed Worker spec, not a wire value, selects
+        # this original owner for its lifetime. Old specs remain OFF.
+        owner.control.stable_message_session = spec.stable_message_session
+        if _claimed_direct_user_entry:
+            owner.control._direct_user_entry = True
         event_loop = OwnerEventLoop(owner, socket_path)
         if resumed_transition_profiles is not None:
             # Every resume route, including a one-node task, comes from the
@@ -1364,8 +1599,14 @@ def _execute_agent_task(
             }
         if transition_profiles is not None:
             for transition_id, profile_id in transition_profiles.items():
-                transition_ports[transition_id] = build_llm_input_port(
-                    selections[profile_id], destination_run_root=destination)
+                peer = verified_peers.get(profile_id)
+                if peer is None:
+                    transition_ports[transition_id] = build_llm_input_port(
+                        selections[profile_id], destination_run_root=destination)
+                else:
+                    from cpn.llm_adapters.factory import _build_selected_resumed_input_port
+                    transition_ports[transition_id] = _build_selected_resumed_input_port(
+                        selections[profile_id], destination_run_root=destination, peer=peer)
         services = ExecutionServices(
             owner=owner, event_loop=event_loop, llm_input_port=port,
             llm_input_ports_by_transition=transition_ports,
@@ -1394,6 +1635,10 @@ def _execute_agent_task(
             managed_capacity = ManagedRunCapacity(policy.max_in_flight)
             services._optional_agent_service.managed_scheduler_policy = policy
             services._optional_agent_service.managed_run_capacity = managed_capacity
+            if (managed_catalogs and type(services) is ExecutionServices
+                    and type(services.gateway) is RegistryGateway):
+                services.gateway._bind_stock_managed_binding_callbacks(
+                    services._optional_agent_service)
         if spec.tool_program_policy is not None:
             services._optional_agent_service.tool_program_policy = spec.tool_program_policy
         with ThreadPoolExecutor(
@@ -1408,6 +1653,7 @@ def _execute_agent_task(
             if stop_requested.is_set():
                 runner.request_owner_stop()
             result = runner.run()
+            adapter_primary_diagnostics = _selected_adapter_primary_diagnostics(runner, result)
     finally:
         for owned_port in dict.fromkeys((
                 *((port,) if port is not None else ()),
@@ -1421,7 +1667,7 @@ def _execute_agent_task(
     if result is None:
         raise RuntimeError("agent task execution returned no owner result")
     result_ref, output = _terminal_output(owner, result.terminal_evidence_ref)
-    return {
+    response = {
         "schema_version": "rpnh/agent_task_result/v1",
         "kind": spec.kind,
         "run_dir": str(destination),
@@ -1436,6 +1682,9 @@ def _execute_agent_task(
         "actual_model_call_counts": list(
             owner._core.event_store.actual_model_call_counts()),
     }
+    if adapter_primary_diagnostics:
+        response["adapter_protocol_rejections"] = list(adapter_primary_diagnostics)
+    return response
 
 
 def run_agent_task(spec: AgentTaskSpec, *, managed_account_resolver_factory=None) -> dict[str, Any]:

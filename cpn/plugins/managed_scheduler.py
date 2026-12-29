@@ -71,8 +71,11 @@ class ManagedSchedulerPolicy:
     policy_id: str = "managed_pure_parallel/v1"
     max_in_flight: int = 2
     conflict_domains: tuple[ManagedConflictDomain, ...] = ()
+    mixed_independent_managed_reads: bool = False
 
     def __post_init__(self):
+        if type(self.mixed_independent_managed_reads) is not bool:
+            raise PluginError("mixed managed read grouping must be boolean")
         if self.policy_id not in {"managed_pure_parallel/v1", "managed_conflict_domains/v1"}:
             raise PluginError("unsupported managed scheduler policy")
         if type(self.max_in_flight) is not int or self.max_in_flight < 1:
@@ -89,6 +92,8 @@ class ManagedSchedulerPolicy:
         value = {"policy_id": self.policy_id, "max_in_flight": self.max_in_flight}
         if self.policy_id == "managed_conflict_domains/v1":
             value["conflict_domains"] = [v.document() for v in self.conflict_domains]
+        if self.mixed_independent_managed_reads:
+            value["mixed_independent_managed_reads"] = True
         return value
 
     @property
@@ -154,6 +159,7 @@ class ManagedRunCapacity:
             raise PluginError("managed run capacity must be a positive integer")
         self.max_in_flight = max_in_flight
         self._condition = Condition()
+        self._release_revision = 0
         self._used = 0
         self._leases: dict[object, _Access] = {}
         self._closed = False
@@ -161,12 +167,15 @@ class ManagedRunCapacity:
         self._pool = ThreadPoolExecutor(
             max_workers=max_in_flight, thread_name_prefix="managed-worker")
 
+    def _can_reserve_locked(self, access):
+        return (self._used != self.max_in_flight
+                and not any(access.conflicts(other) for other in self._leases.values()))
+
     def _reserve(self, access):
         with self._condition:
             if self._closed:
                 raise RuntimeError("managed run capacity is closed")
-            if (self._used == self.max_in_flight
-                    or any(access.conflicts(other) for other in self._leases.values())):
+            if not self._can_reserve_locked(access):
                 return None
             token = object()
             self._leases[token] = access
@@ -177,6 +186,7 @@ class ManagedRunCapacity:
         with self._condition:
             self._leases.pop(token)
             self._used -= 1
+            self._release_revision += 1
             self._condition.notify_all()
 
     def _block(self, operation_key):
@@ -233,6 +243,16 @@ class ManagedToolScheduler:
         outcomes = {}
         was_cancelled = False
         unknown = self.capacity._is_blocked(operation_key)
+        condition = self.capacity._condition
+        completion_revision = [0]
+        subscribed = set()
+
+        # A completion is a wake hint, not a lease or an Owner settlement.
+        # Only keep the small local counter and condition alive in a callback.
+        def completion_hint(_future, condition=condition, revision=completion_revision):
+            with condition:
+                revision[0] += 1
+                condition.notify_all()
 
         def record(call, result=None, error=None, not_started=False):
             nonlocal unknown
@@ -243,6 +263,12 @@ class ManagedToolScheduler:
                 self.capacity._block(operation_key)
 
         while pending or running:
+            if pending and len(running) < self.policy.max_in_flight:
+                # Observe both revisions before any admission/ready scan,
+                # catching notifications between a failed reserve and waiting.
+                with condition:
+                    release_before = self.capacity._release_revision
+                    completion_before = completion_revision[0]
             was_cancelled = was_cancelled or bool(cancelled())
             unknown = unknown or self.capacity._is_blocked(operation_key)
             if was_cancelled or unknown:
@@ -256,6 +282,7 @@ class ManagedToolScheduler:
             completed = [f for f in running if f.done()]
             for future in completed:
                 call, prepared, reserved = running.pop(future)
+                subscribed.discard(future)
                 try:
                     if prepared is None:
                         result = future.result()
@@ -282,6 +309,7 @@ class ManagedToolScheduler:
 
             selected = None
             reserved = None
+            admissible_order = []
             if pending and len(running) < self.policy.max_in_flight and not unknown and not was_cancelled:
                 earlier = []
                 for index, candidate in enumerate(pending):
@@ -289,6 +317,7 @@ class ManagedToolScheduler:
                     # Preserve order among conflicting pending items while
                     # allowing unrelated domains past a temporarily busy one.
                     if not any(access.conflicts(other) for other in earlier):
+                        admissible_order.append(access)
                         reserved = self.capacity._reserve(access)
                         if reserved is not None:
                             selected = index
@@ -326,11 +355,34 @@ class ManagedToolScheduler:
                         self.capacity._release(reserved)
                 continue
 
-            if running:
+            if pending and len(running) < self.policy.max_in_flight:
+                # Subscribe only when admission and completions both matter.
+                # Register outside the capacity lock: an already completed
+                # Future may invoke its callback synchronously.
+                for future in running:
+                    if future not in subscribed:
+                        subscribed.add(future)
+                        future.add_done_callback(completion_hint)
+
+                def admission_or_completion():
+                    nonlocal release_before
+                    if (completion_revision[0] != completion_before
+                            or operation_key in self.capacity._blocked
+                            or self.capacity._closed):
+                        return True
+                    if self.capacity._release_revision != release_before:
+                        release_before = self.capacity._release_revision
+                        # Re-use the original pool predicate on only candidates
+                        # whose pending order would allow them to enter; a
+                        # release in another conflict domain need not rescan.
+                        return any(self.capacity._can_reserve_locked(access)
+                                   for access in admissible_order)
+                    return False
+
+                with condition:
+                    condition.wait_for(admission_or_completion, timeout=0.05)
+            elif running:
                 wait(running, timeout=0.05, return_when=FIRST_COMPLETED)
-            elif pending:
-                with self.capacity._condition:
-                    self.capacity._condition.wait(timeout=0.05)
 
         return ManagedToolBatchResult(
             tuple(outcomes[c.ordinal] for c in sorted(calls, key=lambda c: c.ordinal)),

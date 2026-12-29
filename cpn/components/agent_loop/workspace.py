@@ -797,6 +797,10 @@ class WorkspaceExecutionMixin:
         return tuple(result)
 
     def _project_workspace(self, execution, loop):
+        return WorkspaceExecutionMixin._project_workspace_for_preparation(
+            self, execution, loop, captured=None)
+
+    def _project_workspace_for_preparation(self, execution, loop, *, captured):
         from cpn.rpnh.workspace_settlement import _archive_files
 
         context = self._context(loop)
@@ -817,12 +821,15 @@ class WorkspaceExecutionMixin:
                 context, item.resource_ref)
             self._write_workspace_bytes(
                 root, path, payload, allow_registered_resources=True)
-            located.append(LocatedAgentInput(
+            descriptor = LocatedAgentInput(
                 item.resource_ref, path, semantic_name=item.port_id,
                 file_name="content",
                 summary=header.display_summary or "Registered input",
                 media_type=header.media_type,
-                content_schema_ref=header.content_schema_ref))
+                content_schema_ref=header.content_schema_ref)
+            located.append(descriptor)
+            if captured is not None:
+                captured.append((context, descriptor, payload))
             seen.add(item.resource_ref)
         for relative_path, ref in self._settled_workspace_resources(
                 context, loop.workspace_base_revision_ref):
@@ -834,14 +841,17 @@ class WorkspaceExecutionMixin:
             self._write_workspace_bytes(
                 root, registry_path, payload,
                 allow_registered_resources=True)
-            located.append(LocatedAgentInput(
+            descriptor = LocatedAgentInput(
                 ref, registry_path, semantic_name="workspace_file",
                 file_name=PurePosixPath(relative_path).name,
                 source_relative_path=relative_path,
                 summary=header.display_summary or (
                     f"Registered workspace file {relative_path}"),
                 media_type=header.media_type,
-                content_schema_ref=header.content_schema_ref))
+                content_schema_ref=header.content_schema_ref)
+            located.append(descriptor)
+            if captured is not None:
+                captured.append((context, descriptor, payload))
             seen.add(ref)
         return tuple(located)
 
@@ -911,10 +921,14 @@ class WorkspaceExecutionMixin:
         offset = arguments.get("offset_chars", 0)
         return text[offset:offset + arguments.get("max_chars", 32768)]
 
-    def _read_input(self, execution, loop, arguments, key):
+    def _read_input(self, execution, loop, arguments, key, *, _native_read_projection=None):
         context = self._context(loop)
+        projected = (
+            self._project_workspace(execution, loop)
+            if _native_read_projection is None
+            else _native_read_projection.project(self, execution, loop, context))
         refs = [item.resource_ref
-                for item in self._project_workspace(execution, loop)
+                for item in projected
                 if item.sandbox_path == arguments["path"]]
         if not refs:
             # request_resource returns an exact next-turn locator without
@@ -948,11 +962,15 @@ class WorkspaceExecutionMixin:
             "resource_ref": _resource_payload(ref),
             "use_receipt_ref": _ref_payload(delivery_ref)}
 
-    def _search_text(self, execution, loop, arguments, key):
+    def _search_text(self, execution, loop, arguments, key, *, _native_read_projection=None):
         context = self._context(loop)
+        projected = (
+            self._project_workspace(execution, loop)
+            if _native_read_projection is None
+            else _native_read_projection.project(self, execution, loop, context))
         refs = [
             item.resource_ref
-            for item in self._project_workspace(execution, loop)
+            for item in projected
             if item.sandbox_path == arguments["path"]
         ]
         if len(refs) != 1:
@@ -1092,9 +1110,25 @@ class WorkspaceExecutionMixin:
                 or not 1 <= page_size <= 20):
             raise ValueError("registry resource query page is invalid")
 
+        # The physical address inventory contains other firings' temporary
+        # members. Resolve discovery through this invocation's existing
+        # canonical-plus-exact-firing authority before choosing a path head.
+        store = self.core.event_store
+        authority = store.firing_view(
+            firing_version_id=context.own_transition_firing_ref.version_id,
+            invocation_version_id=context.invocation_ref.version_id)
+        canonical_ids = {
+            str(row["version_id"])
+            for row in store.canonical_object_rows(
+                through_ordinal=authority.canonical.through_ordinal,
+                object_type="resource_address_binding/v1")
+        }
         candidates = []
-        for row in self.core.event_store.object_rows_by_type(
-                "resource_address_binding/v1"):
+        for row in store.object_rows_by_type("resource_address_binding/v1"):
+            version_id = str(row["version_id"])
+            if (version_id not in canonical_ids
+                    and ("object", version_id) not in authority.temporary_members):
+                continue
             binding = json.loads(row["metadata_json"])
             if (binding.get("scope_ref") != _ref_payload(context.task_ref)
                     or not isinstance(binding.get("opaque_name"), str)):
@@ -1385,3 +1419,13 @@ class WorkspaceExecutionMixin:
             "kind": "registered_file_write/v1", "path": path.as_posix(),
             "description": arguments["description"], "output_port_id": port.port_id,
             "resource_ref": _resource_payload(ref), "registered": True}
+
+# Original private projection and its immediately involved operations.
+# Separate from bytes capture; only the factory-bound exact stock path uses it.
+_STOCK_PREPARATION_WORKSPACE_METHODS = {
+    name: vars(WorkspaceExecutionMixin)[name] for name in (
+        "_project_workspace", "_project_workspace_for_preparation",
+        "_settled_workspace_resources", "_workspace_root",
+        "_write_workspace_bytes", "_workspace_relative_path",
+        "_strict_relative_path")
+}

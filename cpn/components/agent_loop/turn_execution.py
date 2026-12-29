@@ -167,12 +167,20 @@ class TurnExecutionMixin:
         backend, transport = json.loads(backend_payload), json.loads(transport_payload)
         if backend["model"] != loop.model_condition:
             raise ResourceIntegrityFault("optional provider provenance changed the exact model")
-        overlay = self.mechanical_lifecycle.latest_context_overlay(loop)
+        if self.mechanical_lifecycle.current_normal_provider_registered(loop):
+            raise StaleAuthorityHead(
+                "current normal provider request already registered; reconcile its exact receipt before new dispatch")
+        interruption = self.mechanical_lifecycle.hydrate_length_interruption(
+            loop, sequence=loop.next_turn_sequence,
+            read_response=lambda ref: self.kernel._read_firing_registered(context, ref))
+        consumed = self.mechanical_lifecycle.consumed_length_overlay(loop, interruption)
+        if interruption is not None and consumed is None:
+            raise ResourceIntegrityFault(
+                "normal turn cannot dispatch before its exact length interruption is consumed")
         dispatch_key = idempotency_key
-        if (overlay is not None
-                and overlay.trigger_reason == "response_length"):
+        if consumed is not None:
             dispatch_key += ":after-compaction:" + str(
-                overlay.compaction_ref.version_id)
+                consumed.compaction_ref.version_id)
         owner_boundary = self.owner.request_boundary(
             context, request_id=dispatch_key)
         try:
@@ -191,7 +199,9 @@ class TurnExecutionMixin:
             raise ResourceIntegrityFault(
                 "owner request boundary is malformed") from exc
         request_bytes = self._envelope(
-            prepared, catalog, owner_messages=owner_messages)
+            prepared, catalog, owner_messages=owner_messages,
+            **({"owner_input_authority_ref": owner_boundary.get("input_authority_ref", {})}
+               if getattr(self.owner.control, "_direct_user_entry", False) else {}))
         request_ref = self._publish_request(
             loop, prepared, request_bytes, dispatch_key + ":recipe",
             owner_input_resources=tuple(owner_input_resources))
@@ -232,27 +242,13 @@ class TurnExecutionMixin:
             "tool_catalog_ref": _resource_payload(loop.tool_catalog_ref),
             "prior_turn_refs": [_ref_payload(ref) for ref in prepared.prior_turn_refs],
             "max_response_bytes": prepared.target.max_response_bytes}
-        if (overlay is not None
-                and overlay.trigger_reason == "response_length"):
-            compaction = self.mechanical_lifecycle.exact_object_document(
-                overlay.compaction_ref,
-                expected_type="agent_context_compaction/v3")
-            interrupted_ref = compaction.get(
-                "interrupted_llm_invocation_ref")
-            interrupted_response = compaction.get(
-                "interrupted_response_resource_ref")
-            if (isinstance(interrupted_ref, Mapping)
-                    and isinstance(interrupted_response, Mapping)):
-                interrupted = self.mechanical_lifecycle.exact_object_document(
-                    _version_from_payload(interrupted_ref),
-                    expected_type="llm_invocation_spec/v1")
-                if interrupted.get("turn_sequence") == loop.next_turn_sequence:
-                    invocation.update(
-                        replay_parent_invocation_ref=dict(interrupted_ref),
-                        replay_after_compaction_ref=_ref_payload(
-                            overlay.compaction_ref),
-                        replay_interrupted_response_ref=dict(
-                            interrupted_response))
+        if consumed is not None:
+            invocation.update(
+                replay_parent_invocation_ref=_ref_payload(
+                    interruption.llm_invocation_ref),
+                replay_after_compaction_ref=_ref_payload(consumed.compaction_ref),
+                replay_interrupted_response_ref=_resource_payload(
+                    interruption.response_resource_ref))
         attempt = self.mechanical_lifecycle.reserve_invocation_attempt(
             loop=loop,
             invocation_ref=invocation_ref,
@@ -283,7 +279,10 @@ class TurnExecutionMixin:
 
 import time
 
-from cpn.rpnh.llm_contracts import LLMInputPortFailure, LLMInputPortInterrupted
+from cpn.rpnh.llm_contracts import (
+    LLMInputPortFailure, LLMInputPortInterrupted,
+    _RegisteredOptionalPreReturnProtocolFailure,
+)
 from cpn.rpnh.response_protocol import LLMResponseProtocolError
 from .compact import ContextPressurePolicy, ContextReductionSettings
 from .models import (
@@ -293,7 +292,7 @@ from .service import (
     CompletedAgentContextCompaction, CompletedAgentLLMInvocation,
     PreparedAgentContextCompaction, PreparedAgentLLMTurn,
     PreparedParentOwnedDelegatedSubtaskCall, _LLMExecutionBlock,
-    _AgentLLMInputInterrupted,
+    _AgentLLMInputInterrupted, _block_selected_adapter_pre_return,
 )
 
 
@@ -310,20 +309,31 @@ def request_agent_turn_v1(
     catalog: AgentToolCatalog, *, idempotency_key: str,
 ) -> CompletedAgentLLMInvocation:
     current_loop = loop
-    turn_context = self._registry.prepare_agent_turn_context_v1(
-        execution, current_loop, catalog,
-        tool_output_byte_limit=(
-            self._reduction_settings.tool_output_byte_limit))
+    def prepare_normal_context():
+        mirror = getattr(self, "_selected_mcp_semantic_mirror_preparer", None)
+        if mirror is not None:
+            return mirror(execution, current_loop, catalog,
+                tool_output_byte_limit=self._reduction_settings.tool_output_byte_limit,
+                reference_older_registered_inputs=(self._reduction_settings.registered_input_history_mode is not None),
+                complete_registry_catalog_delivery=(self._reduction_settings.registry_catalog_delivery_mode is not None))
+        delivery = getattr(self, "_selected_registry_catalog_delivery_preparer", None)
+        if delivery is not None:
+            return delivery(execution, current_loop, catalog,
+                tool_output_byte_limit=self._reduction_settings.tool_output_byte_limit,
+                reference_older_registered_inputs=(self._reduction_settings.registered_input_history_mode is not None))
+        selected = getattr(self, "_selected_registered_input_history_preparer", None)
+        preparer = (self._registry.prepare_agent_turn_context_v1
+                    if selected is None else selected)
+        return preparer(execution, current_loop, catalog,
+            tool_output_byte_limit=self._reduction_settings.tool_output_byte_limit)
+    turn_context = prepare_normal_context()
     if turn_context.forced_compaction_reason == "response_length":
         compacted = self.compact_agent_context_v1(
             execution, current_loop, catalog,
             trigger_reason="response_length", force=True,
             idempotency_key=f"{idempotency_key}:response-length")
         current_loop = compacted.waiting_loop
-        turn_context = self._registry.prepare_agent_turn_context_v1(
-            execution, current_loop, catalog,
-            tool_output_byte_limit=(
-                self._reduction_settings.tool_output_byte_limit))
+        turn_context = prepare_normal_context()
         if turn_context.forced_compaction_reason is not None:
             raise AgentLoopProtocolError(
                 "response-length compaction did not close its trigger")
@@ -341,15 +351,16 @@ def request_agent_turn_v1(
             raise AgentLoopProtocolError(
                 "Registry returned no context-pressure decision")
         if pressure_required:
+            pressure_key = f"{idempotency_key}:context-pressure"
+            source = turn_context.context_pressure_source_overlay_ref
+            if source is not None:
+                pressure_key += f":after-response-length:source-overlay:{source.version_id}"
             compacted = self.compact_agent_context_v1(
                 execution, current_loop, catalog,
                 trigger_reason="context_pressure", force=False,
-                idempotency_key=f"{idempotency_key}:context-pressure")
+                idempotency_key=pressure_key)
             current_loop = compacted.waiting_loop
-            turn_context = self._registry.prepare_agent_turn_context_v1(
-                execution, current_loop, catalog,
-                tool_output_byte_limit=(
-                    self._reduction_settings.tool_output_byte_limit))
+            turn_context = prepare_normal_context()
     while True:
         try:
             if self._registry.task_model_call_handoff_required_v1(execution):
@@ -382,6 +393,10 @@ def request_agent_turn_v1(
                     submission_state=interrupted.submission_state,
                     waiting_loop=current_loop) from interrupted
             except LLMInputPortFailure as failure:
+                if isinstance(failure, _RegisteredOptionalPreReturnProtocolFailure):
+                    raise _block_selected_adapter_pre_return(
+                        self._registry, execution, turn_context.loop, attempt, failure,
+                        boundary="llm_adapter_pre_return_normal") from failure
                 disposition = failure.disposition
                 failure_code = failure.failure_code
                 submission_state = failure.submission_state

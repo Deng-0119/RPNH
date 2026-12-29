@@ -227,6 +227,9 @@ def _prepared_reference(
     except (KeyError, TypeError, ValueError) as exc:
         raise ResourceIntegrityFault(
             "direct resource provenance refs are malformed") from exc
+    if (metadata.get("origin_kind") == "parent_owned_delegated_subtask_tool_catalog"
+            and not isinstance(metadata.get("origin"), Mapping)):
+        raise ResourceIntegrityFault("delegated child catalog origin is malformed")
     invocation = self._exact_object_for_view(
         authority, producer_ref, expected_type="invocation/v1")
     binding = self._exact_object_for_view(
@@ -326,6 +329,56 @@ def _prepared_reference(
                        for value in input_refs)):
             raise ResourceIntegrityFault(
                 "fresh provider request lacks direct strong relations")
+    elif metadata.get("origin_kind") == "parent_owned_delegated_subtask_tool_catalog":
+        # A new derived child catalog belongs only to the current sponsoring
+        # firing.  No canonical-member read or new authority is granted.
+        extensions = metadata.get("extensions")
+        child = (extensions.get("registry.parent_owned_delegated_subtask/v1")
+                 if isinstance(extensions, Mapping) else None)
+        if not isinstance(child, Mapping):
+            raise ResourceIntegrityFault("delegated child catalog owner is malformed")
+        try:
+            session = child["child_session_id"]
+            action_id = child["parent_action_id"]
+            action_ref = _version_from_payload(child["parent_action_ref"])
+            if not isinstance(session, str) or not isinstance(action_id, str):
+                raise TypeError("non-text owner identity")
+            TypedId.parse(session, expected="delegated_leaf_session")
+            action = TypedId.parse(action_id, expected="agent_action")
+            if (action_ref.entity_type != "agent_action/v2"
+                    or action_ref.entity_id != action
+                    or action_ref.version_id.kind != "agent_action_version"
+                    or session != str(_stable_id("delegated_leaf_session",
+                        producer_ref.version_id, action_ref.version_id))):
+                raise ValueError("mismatched future action identity")
+            own_firing = _version_from_payload(invocation.metadata["own_transition_firing_ref"])
+            if own_firing.entity_type != "transition_firing/v1":
+                raise ValueError("invalid sponsoring firing")
+            loop = consumer_authority.metadata
+            parent_catalog = _resource_from_payload(loop["tool_catalog_ref"]).as_version_ref()
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ResourceIntegrityFault("delegated child catalog owner is malformed") from exc
+        if (not isinstance(authority, FiringView)
+                or ("object", str(ref.resource_version_id)) not in authority.temporary_members
+                or authority.invocation_version_id != str(producer_ref.version_id)
+                or authority.firing_version_id != str(own_firing.version_id)
+                or invocation.metadata.get("operation_execution_lease_ref") != metadata.get("lifetime_ref")
+                or consumer_authority_ref.entity_type != "agent_loop/v1"
+                or loop.get("invocation_ref") != _ref_payload(producer_ref)
+                or loop.get("operation_binding_ref") != _ref_payload(binding_ref)
+                or consumer.get("boundary") != "not_applicable"
+                or metadata.get("descriptors") != {"content_role": "delegated_agent_tool_catalog"}
+                or ref.resource_id != _stable_id("resource", "delegated-child-tool-catalog", session)
+                or ref.resource_version_id != _stable_id("resource_version", "delegated-child-tool-catalog", session)
+                or metadata["origin"].get("primary_ref") != _ref_payload(binding_ref)
+                or metadata["origin"].get("secondary_ref") != _ref_payload(consumer_authority_ref)
+                or input_refs != (parent_catalog,)
+                or strong_relation_targets("produced_by") != [_ref_payload(producer_ref)]
+                or strong_relation_targets("derived_from") != sorted([
+                    _ref_payload(binding_ref), _ref_payload(consumer_authority_ref),
+                    _ref_payload(parent_catalog)], key=canonical_json)):
+            raise ResourceIntegrityFault(
+                "delegated child catalog differs from exact firing authority")
     elif metadata.get("origin_kind") == "provider_raw_response":
         attempt_ref = _version_from_payload(
             metadata["origin"]["primary_ref"])

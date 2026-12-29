@@ -10,6 +10,8 @@ import re
 import sys
 import time
 
+from cpn.rpnh.response_protocol import canonicalize_llm_response_payload
+
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -93,4 +95,4 @@ def decide(request):
 if __name__ == "__main__":
     if sys.argv[1:] != ["--decide"]:
         raise SystemExit("runtime_support.py --decide")
-    sys.stdout.write(encode(decide(json.load(sys.stdin))))
+    sys.stdout.buffer.write(canonicalize_llm_response_payload(decide(json.load(sys.stdin))))

@@ -103,6 +103,19 @@ def build_llm_input_port(
         selection: LLMExecutionSelection | RegisteredLLMExecutionSelection, *, destination_run_root: Path,
         resolver=None, renderer=None, before_dispatch=None,
 ) -> LLMInputPort:
+    return _build_input_port(selection, destination_run_root=destination_run_root,
+        resolver=resolver, renderer=renderer, before_dispatch=before_dispatch)
+
+
+def _build_selected_resumed_input_port(selection, *, destination_run_root, peer):
+    from ._route_peer_resume import _VerifiedResumePeers
+    if type(peer) is not _VerifiedResumePeers or type(selection) is not LLMExecutionSelection:
+        raise TypeError("exact stock private selected resume and prior route validation required")
+    return _build_input_port(selection, destination_run_root=destination_run_root, _peer=peer)
+
+
+def _build_input_port(selection, *, destination_run_root, resolver=None, renderer=None,
+                      before_dispatch=None, _peer=None):
     if type(selection) is RegisteredLLMExecutionSelection:
         from .external_provider import ExternalProviderInputPort
         port = ExternalProviderInputPort.from_public(selection,
@@ -119,6 +132,9 @@ def build_llm_input_port(
         raise TypeError("adapter factory requires a pathlib.Path run root")
     target = selection.input_target
     policy = selection.as_registry_policy()
+    if _peer is not None and (selection.adapter_kind != "external_provider"
+                              or policy != _peer.expected_policy):
+        raise LLMExecutionConfigError("adapter configuration differs from the exact registered resume")
     try:
         if _private_kind(selection.adapter_config_path) != selection.adapter_kind:
             raise AdapterConfigError(
@@ -134,8 +150,10 @@ def build_llm_input_port(
         }
         if selection.adapter_kind == "external_provider":
             from .external_provider import ExternalProviderInputPort
-            port: LLMInputPort = ExternalProviderInputPort(
-                **common, before_dispatch=before_dispatch)
+            port: LLMInputPort = (ExternalProviderInputPort(
+                **common, before_dispatch=before_dispatch) if _peer is None else
+                ExternalProviderInputPort._from_verified_resume(
+                    _peer, **common, before_dispatch=before_dispatch))
         else:
             from .local_process import LocalProcessInputPort
             port = LocalProcessInputPort(**common)

@@ -4,9 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rpnh-harness"
-version = "0.2.0"
+version = "0.4.0"
 description = "Registry-governed agent harness with typed PetriNet execution"
-dynamic = ["readme"]
+readme = "README.md"
 license = "MIT"
 license-files = [
   "LICENSE",
@@ -29,12 +29,13 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/Deng-0119/RPNH"
-Documentation = "https://github.com/Deng-0119/RPNH/blob/main/docs/index.md"
+Documentation = "https://github.com/Deng-0119/RPNH/releases"
 Repository = "https://github.com/Deng-0119/RPNH.git"
 Issues = "https://github.com/Deng-0119/RPNH/issues"
-Changelog = "https://github.com/Deng-0119/RPNH/blob/main/CHANGELOG.md"
+Changelog = "https://github.com/Deng-0119/RPNH/releases"
 
 [project.optional-dependencies]
+stream-openai = ["openai==3.74.1", "pydantic>=2,<3"]
 # Optional connectors remain opt-in; these pins match the reviewed bridge contracts.
 mcp = ["mcp==1.30.0"]
 skills = ["strictyaml==1.7.3"]

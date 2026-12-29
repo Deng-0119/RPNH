@@ -3,6 +3,8 @@
 No validator here opens a SQLite connection or reads staged metadata as
 authority. Exact historical witnesses are independent of today's membership.
 """
+
+from .catalog_command_storage import load_command_row
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -101,7 +103,7 @@ def read_fence(store, db, task, action):
 
 
 def check_replay(store, db, task, existing, action):
-    material = json.loads(existing['command_json'])
+    material = load_command_row(existing)
     recorded = material.get('user_collaboration')
     if recorded is None and action is None:
         protected = db.execute('SELECT 1 FROM objects o JOIN events e ON e.event_id=o.published_event_id '

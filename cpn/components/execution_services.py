@@ -25,6 +25,25 @@ from cpn.rpnh.registry.resource_verification import verify_resource
 from cpn.rpnh.registry.resources import CanonicalInvocationAuthority
 from cpn.rpnh.registry.schema_catalog import canonical_json
 
+ 
+def _selected_stock_pre_return_protocol_rejection(input_port, error) -> bool:
+    """Select only the two original stock adapter protocol-normalization failures."""
+    from cpn.rpnh.llm_contracts import LLMInputPortFailure
+    if (not isinstance(error, LLMInputPortFailure)
+            or error.disposition != "protocol_rejected"
+            or error.submission_state != "response_observed"):
+        return False
+    from cpn.llm_adapters.factory import BoundLLMInputPort
+    if type(input_port) is BoundLLMInputPort:
+        input_port = input_port._port
+    if error.failure_code == "ResponseEnvelopeError":
+        from cpn.llm_adapters.local_process import LocalProcessInputPort
+        return type(input_port) is LocalProcessInputPort
+    if error.failure_code == "response_normalization_response_protocol_invalid":
+        from cpn.llm_adapters.external_provider import ExternalProviderInputPort
+        return type(input_port) is ExternalProviderInputPort
+    return False
+
 
 class _RegisteredOptionalInputBinding:
     """Per-firing accounting around the SAME configured neutral input port.
@@ -64,7 +83,16 @@ class _RegisteredOptionalInputBinding:
                 if callable(interruptible) else
                 self.input_port.request_once(attempt))
         except Exception as exc:
-            from cpn.rpnh.llm_contracts import LLMInputPortInterrupted
+            from cpn.rpnh.llm_contracts import (
+                LLMInputPortInterrupted, _RegisteredOptionalPreReturnProtocolFailure,
+            )
+            if _selected_stock_pre_return_protocol_rejection(self.input_port, exc):
+                # The original authorized prepare already succeeded, but this
+                # actual selected adapter raised before returning canonical
+                # bytes. Do not claim that any prior/late Registry raw is absent.
+                raise _RegisteredOptionalPreReturnProtocolFailure(
+                    exc, attempt=attempt,
+                    execution_lease_ref=self.execution.operation_execution_lease_ref) from exc
             if not isinstance(exc, LLMInputPortInterrupted):
                 raise
             self.gateway.record_optional_input_owner_interruption(
@@ -218,6 +246,10 @@ class ExecutionServices:
             self._optional_agent_service = OptionalAgentLoopRegistryService(owner=owner,
                 kernel=self._kernel, repository=self._repository, provider_attempts=provider_attempts,
                 invoke_tool=self._invoke_registered_tool)
+            # Current ordered action settlement observes the same original owner
+            # stop signal inside its ordinal frame (also on non-managed turns).
+            self._optional_agent_service.ordered_effect_interruption_requested = (
+                self._interruption_requested)
             methods.update(self._optional_agent_service.gateway_methods())
             methods["prepare_optional_input_submission"] = self._prepare_optional_input_submission
             methods["register_optional_input_return"] = self._register_optional_input_return
@@ -232,6 +264,16 @@ class ExecutionServices:
             methods.update(
                 self._registered_host_llm_service.gateway_methods())
         self.gateway = RegistryGateway(event_loop, methods)
+        # Existing public material-bound/custom service keeps its exact
+        # ordinary preparation. Only this actual native Owner factory selects
+        # the stock synchronous callback alternative; not direct service users.
+        if (type(self) is ExecutionServices and type(owner) is RunOwner
+                and type(event_loop) is OwnerEventLoop
+                and registered_material_context is None
+                and managed_operation_batches is None and managed_operation_outputs is None
+                and self._optional_agent_service is not None):
+            self.gateway._bind_stock_material_preparation_callbacks(
+                self._optional_agent_service)
 
     def __setattr__(self, name, value):
         if (hasattr(self, '_material_port_association')

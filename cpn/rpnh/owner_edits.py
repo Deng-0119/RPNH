@@ -43,10 +43,158 @@ class OwnerEdits:
     def __init__(self, owner):
         self.owner = owner
         self.queue = []
+        self._protected_withdrawal_uncertain = None
 
     def read_receipt(self, command_id):
         from .owner_edit_receipts import read_edit_receipt
         return read_edit_receipt(self.owner, command_id)
+
+    def _protected_pending_guard(self):
+        if self._protected_withdrawal_uncertain is not None:
+            raise RegistryConflict("protected pending withdrawal outcome is unknown; original queue held")
+
+    def _protected_pending_choice(self, edit, session, status):
+        from .registry.user_collaboration import check_handle
+        action = check_handle(self.owner._core.event_store, edit.collaboration_action)
+        if (action.kind != "adopt" or action.session.ref != session.ref
+                or action.session.actor != session.actor or edit.status != status):
+            raise RegistryConflict("selected pending edit differs from its original protected Owner action")
+        receipt = self.read_receipt(edit.command_id)
+        candidate_ref = ref_payload(edit.publication.declaration_resource_ref.as_version_ref())
+        command_ref = ref_payload(edit.request.owner_command_ref.as_version_ref())
+        if (receipt.get("status") != status or receipt.get("candidate_ref") != candidate_ref
+                or receipt.get("owner_command_ref") != command_ref):
+            raise RegistryConflict("live pending edit differs from its exact latest receipt")
+        return {"command_id": edit.command_id, "decision_ref": ref_payload(action.reference),
+                "owner_command_ref": command_ref,
+                "candidate_record_ref": ref_payload(edit.candidate_record.as_version_ref()),
+                "candidate_ref": candidate_ref, "latest_result_ref": receipt["result_ref"]}
+
+    def protected_pending_selection(self, session, project_ref, edit_command_id, *, continue_next):
+        """One exact current protected FIFO head; a separate explicit successor choice."""
+        from .registry._event_store.protected_pending_withdrawal import validate_params, validate_current
+        from .registry._event_store.user_collaboration import exact
+        from .registry.user_collaboration import DECISION
+        if self._protected_withdrawal_uncertain is not None:
+            return {"status": "HOLD_UNKNOWN_WITHDRAWAL", "original_queue_held": True}
+        if (type(continue_next) is not bool or not self.queue
+                or self.queue[0].command_id != edit_command_id):
+            raise RegistryConflict("select the exact retained protected FIFO head")
+        owner, edit = self.owner, self.queue[0]
+        core = owner._core
+        if core.read_only or core.writer_epoch != core.event_store.writer_epoch:
+            raise RegistryConflict("protected pending selection requires the current live Owner")
+        snapshot = owner.snapshot()
+        if snapshot["active_firings"]:
+            raise RegistryConflict("protected pending selection requires drained current Owner")
+        old = self._protected_pending_choice(edit, session, "NEEDS_MARKING_DECISION")
+        if continue_next:
+            if len(self.queue) < 2:
+                raise RegistryConflict("no original immediate pending successor selected")
+            next_choice = self._protected_pending_choice(self.queue[1], session, "REGISTERED")
+        else:
+            next_choice = None
+        with core.event_store.connect() as db:
+            db.execute("BEGIN")
+            decision = exact(core.event_store, db, core.task_id, old["decision_ref"], DECISION)
+            data = decision["data"]
+            params = {"project_ref": ref_payload(project_ref),
+                      "task_ref": snapshot["task_ref"], "run_ref": snapshot["run_ref"],
+                      "branch_ref": data["expected_branch_ref"], "head_ref": data["expected_head_ref"],
+                      "runtime_ref": snapshot["net_ref"], "checkpoint_ref": snapshot["checkpoint_ref"],
+                      "accepted_receipt_ref": data["accepted_receipt_ref"],
+                      "cut": [db.execute("SELECT COALESCE(MAX(ordinal),0) FROM events").fetchone()[0],
+                              core.writer_epoch],
+                      "old": old, "next": next_choice, "continue_next": continue_next}
+            validate_params(params)
+            validate_current(core.event_store, db, core.task_id, session, params)
+        return {"status": "EXACT_PROTECTED_PENDING_SELECTION", "selection": params}
+
+    def _protected_withdrawal_align(self, edit, previous_pause, *, committed):
+        if not self.queue or self.queue[0] is not edit:
+            raise RegistryConflict("protected withdrawal original queue head changed")
+        if committed:
+            self.queue.pop(0)
+        self.owner.admission_paused = (previous_pause or
+            any(item.status != "NEEDS_MARKING_DECISION" for item in self.queue)) if committed else previous_pause
+        self._protected_withdrawal_uncertain = None
+
+    def protected_withdraw(self, params, command_id, *, action):
+        """One explicit new protected withdrawal, never ordinary retract/correct."""
+        from .registry._event_store.protected_pending_withdrawal import (
+            validate_params, command_key, suffix, creation, read_existing,
+            effect_data, descriptors, _lineage, ACTION)
+        from .registry.user_collaboration import check_handle
+        core = self.owner._core
+        validate_params(params)
+        check_handle(core.event_store, action)
+        if (action.kind != ACTION or action.creation != creation(command_id, params)
+                or core.read_only or core.writer_epoch != core.event_store.writer_epoch):
+            raise RegistryConflict("withdrawal requires the original current trusted Owner")
+        fence = self._protected_withdrawal_uncertain
+        if fence is not None:
+            if fence["command_id"] != command_id or not canonical_json(fence["params"]) == canonical_json(params):
+                self._protected_pending_guard()
+        # Exact same-scope readback of a stable command never invokes advance.
+        with core.event_store.connect() as db:
+            db.execute("BEGIN")
+            prior = read_existing(core.event_store, db, core.task_id, action, command_id, params)
+        if fence is not None:
+            self._protected_withdrawal_align(fence["edit"], fence["previous_pause"], committed=prior is not None)
+            return {"withdrawal": prior, "next": None, "replayed": prior is not None,
+                    "status": "WITHDRAWAL_READBACK" if prior is not None else "WITHDRAWAL_NOT_COMMITTED"}
+        if prior is not None:
+            return {"withdrawal": prior, "next": None, "replayed": True,
+                    "status": "WITHDRAWAL_READBACK"}
+        selected = self.protected_pending_selection(action.session,
+                    _version_from_payload(params["project_ref"]), params["old"]["command_id"],
+                    continue_next=params["continue_next"])
+        if selected.get("status") != "EXACT_PROTECTED_PENDING_SELECTION" or not canonical_json(
+                selected["selection"]) == canonical_json(params):
+            raise RegistryConflict("protected pending withdrawal selection changed")
+        edit = self.queue[0]
+        successor = self.queue[1] if params["continue_next"] else None
+        previous_pause = self.owner.admission_paused
+        key = command_key(command_id, params)
+        tx = core.begin(idempotency_key=key)
+        tx.bind_collaboration_action(action)
+        data = effect_data(command_id, params, action, tx.transaction_id)
+        with tx.stage_payloads():
+            result = self.owner.control.publish("result", edit.command_id,
+                str(edit.publication.net_ref.entity_id), data,
+                lineage=tuple(_version_from_payload(r) for r in _lineage(params)),
+                transaction=tx, descriptors=descriptors(command_id), suffix=suffix(command_id))
+        committed = False
+        try:
+            tx.commit()
+            committed = True
+            # Keep the immediate queue alignment inside the very same
+            # exception boundary as the committed effect.
+            self._protected_withdrawal_align(edit, previous_pause, committed=True)
+        except BaseException as first:
+            self._protected_withdrawal_uncertain = {"command_id":command_id, "params":params,
+                "edit":edit, "previous_pause":previous_pause}
+            self.owner.admission_paused = True
+            if not committed:
+                try:
+                    with core.event_store.connect() as db:
+                        db.execute("BEGIN")
+                        observed = read_existing(core.event_store, db, core.task_id, action, command_id, params)
+                    self._protected_withdrawal_align(edit, previous_pause, committed=observed is not None)
+                except BaseException as secondary:
+                    first.add_note("protected withdrawal readback remains held: " + type(secondary).__name__)
+            raise
+        withdrawal = {**data, "result_ref":ref_payload(result.as_version_ref())}
+        response = {"withdrawal":withdrawal, "next":None, "replayed":False, "status":"RETRACTED"}
+        if successor is not None:
+            if not self.queue or self.queue[0] is not successor:
+                raise RegistryConflict("original explicitly selected successor no longer heads the queue")
+            try:
+                response["next"] = self.advance()
+            finally:
+                if previous_pause:
+                    self.owner.admission_paused = True
+        return response
 
     def retract(self, arguments, command_id, *, collaboration_action=None):
         from .registry.user_collaboration import owner_edit_action
@@ -165,6 +313,7 @@ class OwnerEdits:
         return {**body, "result_ref": ref_payload(resource.as_version_ref())}
 
     def submit(self, arguments, command_id, *, collaboration_action=None):
+        self._protected_pending_guard()
         from .registry.user_collaboration import owner_edit_action
         collaboration_action = owner_edit_action(self.owner._core, command_id, collaboration_action)
         required = {"candidate", "base_net_ref", "marking_mapping", "retire_token_refs", "owner_inputs"}
@@ -291,6 +440,7 @@ class OwnerEdits:
 
     def advance(self):
         """Called on submission and after each ordinary operation completion."""
+        self._protected_pending_guard()
         if not self.queue:
             self.owner.admission_paused = False
             return None

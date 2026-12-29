@@ -1,108 +1,89 @@
----
-name: rpnh-compatibility
-description: "Compatibility and known limitations"
-metadata:
-  document-kind: guide
-  audience: user-and-developer
-  language: en
-  counterpart: compatibility_ZH.md
-  revision: "2026-11-22.1"
-  status: maintained
----
+The DSH operator guide refers to the [historical compatibility notes](https://github.com/Deng-0119/RPNH/blob/f59bdb9ac0185d9a82f41c29cc620708a65b3a4f/docs/guides/compatibility.md). These notes describe earlier releases and provide no new platform qualification for 0.3.0.
 
-[English](compatibility.md) | [中文](compatibility_ZH.md)
+### Owner-channel status observation
 
-# Compatibility and known limitations
+For an authorized child task, a socket reset or timeout can make the live Owner
+snapshot unavailable even when the Registry's status was read successfully
+earlier in that same status request. In that case, `status_observation` names
+whether the Registry basis is `same_call_prior_read` or `unavailable`.
+The prior read is durable information at that earlier point in the request,
+not current active firings, a new authorization, a failure, or a completion.
+Process status retains its original independent meaning. The Basic CLI status/list
+and frontend status/list preserve the same distinction; no additional read,
+retry, resubmission, or recovery is performed. Other channel errors and successful
+live snapshots retain the original behavior.
 
-RPNH supports Linux and WSL2 with Python 3.11 or newer. Native Windows and
-macOS are not supported. Optional clients have exact version requirements.
+### Basic task list/status unavailable
 
-## Frontend versions
+If an authorized task-list or selected-task status observation encounters SQLite
+`SQLITE_NOTADB`, Basic reports that no complete list or task status was returned
+and leaves the input loop available. It does not return a partial list, change
+the selected task, retry, stop a task, repair the database, or change permission.
+A separately authorized task with a known ID can still be selected using
+`/switch TASK_ID` and queried with `/status`. This does not establish the failed
+task's state or undo an earlier valid Registry reconciliation. Other database
+errors and other commands retain their original behavior.
 
-| Integration | Selected version | Scope |
-|---|---|---|
-| Basic | Included with RPNH | Terminal conversation and task controls; no external UI client |
-| Codex | 0.163.0 by default | Text, model selection and committed session history over the RPNH app-server adapter |
-| Codex candidate | 0.166.0, explicit Python selection | Version-specific protocol candidate; see [selection and limits](codex-candidate-0166.md) |
-| Codex candidate | 0.171.0, explicit `candidate-0.171.0` selection | 2026-11-22 WSL2 live batch-summary-v1 and nonempty same-root reopen passed; exact model and call scope below |
-| OpenCode | 1.19.4 by default | Attach client over RPNH's HTTP/SSE adapter; see [OpenCode setup](opencode.md) |
-| OpenCode candidate | 2.2.5, explicit protocol selection | REST/authentication and non-durable connection/status events only; no complete native frontend or durable message stream |
-| OpenCode candidate | 2.2.6, existing explicit selection | One bound ordinary-text session, profile selection, history and checkpoint controls; no native tool execution or full-client certification |
-| Integrated DSH Web | Default 0.2.2-alpha.2; opt-in 0.2.2-rc.1 / 0.2.2-rc.5 | `rpnh --frontend dsh`; one bound MainSession, text, model/effort selection and RPNH controls |
-| Stock DSH operator plugin | DSH 0.2.2-alpha.2 | Separately installed operator plugin and matching Python companion; manual installation |
+### Tool argument syntax diagnostics
 
-Select Codex 0.171.0 with `rpnh frontend setup codex --codex-bin /absolute/path/to/stock/codex --codex-compatibility-profile candidate-0.171.0`.
-The following 2026-11-22 results belong to the earlier frontend acceptance
-source; they are not a rerun or installation acceptance of the historical RC8 candidate.
-The earlier no-model native fresh/reopen check passed, and an independent wheel
-reported `available=true` through actual `frontend setup` and `frontend list`.
-The separate 2026-11-22 live `batch-summary-v1` task passed on WSL2 with
-`gpt-5.6-terra` / `high` via the RPNH official Codex subscription CLI route:
-one native input, two Registry-settled calls, and correct count/total/mean/min/max
-of `3/36/12/9/15`. Nonempty same-root reopening read the original answer without
-new calls. This is evidence for that exact route and task.
-DSH Web alpha.2 uses 32 official Web packages; each rc candidate uses 33.
-The rc.1 profile is an existing opt-in. On 2026-11-22, rc.5 passed WSL2 frozen
-installation, 17/17 native BFF/projection tests with zero skips (including three
-Chrome browser cases with a scripted backend), and empty same-root cold reopening
-with the actual Python Owner and Web. These scripted/no-model checks are separate
-from the first authorized live submission: the driver misread `running` plus
-`reconciliation_required` as terminal and actively closed the Owner. The result
-was `stopped_by_owner`, zero settled calls, `submission_unknown` and no registered
-answer. That first unknown submission remains separate historical evidence.
-After repair, a separately approved independent task with a new input set passed
-through the genuine browser on source `b65f6682`, with `gpt-5.6-terra` / `high`:
-one input, two settled calls, observed completion in 81.464 seconds, correct
-count/total/mean/min/max `3/45/15/10/21`, and semantic verifier exit 0. Same-root
-read-only reopening passed in 4.486 seconds with zero native submissions; the
-same browser session, Registry references and counters were retained, and the
-original answer was readable in the actual DOM. This exact live outcome is
-separate from the scripted-backend suite. Exact tools, selection and the
-independent legacy 0.2.1-rc.2 host are described in the [DSH guide](dsh.md).
+When the existing tool argument JSON parser rejects syntax, the error now includes
+a fixed reason category and the parser's one-based line and column, plus an
+instruction to supply one complete JSON object. This is a parser-reported position,
+not an automatic repair or guarantee of the location of a missing delimiter.
+Other validation and execution errors retain their previous behavior. Original
+raw arguments, rejection records, tool result bounds and recovery stay unchanged;
+a very small existing output window can still omit the complete diagnostic.
 
-The two DSH integrations use different installation paths. Follow the
-[integrated Web guide](dsh.md) or [stock operator guide](../../integrations/dsh/operator/README.md)
-for the selected integration. Basic, Codex and OpenCode use RPNH-owned sessions,
-providers, tools, Registries and recovery. A frontend version does not grant
-additional execution permissions.
+### Selected turn investigation (private candidate)
+For an explicitly selected existing local Run, use
+`rpnh net --run RUN_DIR --selected-turn-investigation SELECTION_JSON`.
+Alternatively use an already authorized opted-in v3 read HOST:
+`rpnh net --read-host-config HOST_JSON --selected-turn-investigation SELECTION_JSON`,
+or the corresponding independent Viewer's **Selected turn investigation** page.
+The JSON names one `source_id` (registered or `local-unbound` for the direct
+unbound Run), `run`, `rounds` (one or two exact neutral/attempt refs with
+optional call/provider/materialization/terminal refs), and `actions` (one or
+more exact v2/v3 action refs); each ref is the existing local typed triple
+`entity_type, logical_id, version_id`. Set `inspect_selected_materials: true`
+only when the existing source and precise material rights permit inspection.
+Otherwise metadata is the default. Each round uses the same acquired source
+cut and existing evidence and role checks; one target cannot borrow the proof
+or authority of another. If two selected rounds have no exact observed
+adjacent link, comparison is unknown. Full ordinary-read projection refers
+to the requested slice, not necessarily the whole source, and is not model
+visibility. Independent Reader does not infer managed-output full disclosure
+without its existing specific scope. Direct Owner can use the existing
+managed-result matcher only on authorized exact selected recipe and result
+locators. The original single-selection commands remain unchanged. No
+automatic Worker, model, write, resume, or remote access is introduced.
 
-The Codex compatibility table also retains explicit `pinned-0.155.0` and
-`candidate-0.161.0` profiles for legacy callers. Neither is the current default.
-Client discovery responses do not imply installed plugins, MCP services, memory,
-attachments or arbitrary process execution. Unsupported operations are rejected.
+A returned v3 action has no recorded model-visible result reference. For the
+trusted local Owner, a full/bounded/reference managed projection requires the
+original settled action and its exact returned receipt plus the selected
+successor registered request recipe in the same current cut, with both material
+policies intact. A valid EOF-only page/locator has no content and is reference
+evidence only, not a slice or repeated content. It never establishes wire
+delivery or semantic use. The
+independent Observer does not gain any new managed-result scope.
 
-## Source and release packages
+Ordinary Harness: a consumed length ancestor determines normal replay lineage across later pressure overlays. A necessary post-length pressure identifies its exact source overlay. Already-dispatched unknown requests retain the existing reconciliation boundary.
 
-[RPNH v0.1.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0) is the formal release. For the verified, pinned npm installation on WSL2 Linux x86_64 (Basic), including the `uv` requirement, use the [installation guide](installation.md).
+Ordinary Harness: an already registered in-flight compaction is reused only when the original command, immutable recipe and registered target/reduction policy agree; only the stock allowance observation can legitimately differ.
 
-[RPNH v0.1.0rc9](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc9) is a historical prerelease. To reproduce it, use the pinned [`rpnh-bootstrap@0.1.0-rc.9`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.9) command in the [historical RC9 npm installation guide](linux-npm-candidate.md). The original anonymous fresh install used an unpinned command when both `latest` and `next` pointed to RC9; it passed activation, first setup and offline doctor on WSL2 Linux x86_64 with persistent CPython 3.12.13 (Basic). That result does not qualify upgrades, rollback, other platforms or optional frontends. Earlier frontend evidence in this guide retains its original version and scope.
+### Delegated leaf association (private candidate)
+The existing exact selected metadata projection accepts the uniquely completed legal ordered action batch as well as the ordinary waiting successor. It does not open child material, widen the Reader scope, or infer physical capacity, live availability or model adoption. A missing or conflicting settlement remains unknown.
 
-For historical comparison, [RPNH v0.1.0rc8](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc8) is a GitHub prerelease. [`rpnh-bootstrap@0.1.0-rc.8`](https://www.npmjs.com/package/rpnh-bootstrap/v/0.1.0-rc.8) is published on npm. Anonymous GitHub and npm installation, activation and version readback passed on WSL2 x86_64 / CPython 3.13.12 (Basic). See [release scope](releases.md). The October 30
-[v0.1.0rc3 release](https://github.com/Deng-0119/RPNH/releases/tag/v0.1.0rc3)
-contains the Python wheel and stock DSH operator tarball built from
-`bc7755d0a0111a0045c86ed4508b11e1cb4a38bc`. Later changes on `main` are not in
-those uploaded files. Install a selected source revision to use later fixes;
-changing `main` does not upgrade an existing installation.
+### Selected Run capability facts without a listener
 
-Later source fixes include workspace-call correlation, DSH bridge cancellation,
-Codex reopening of the bound thread, and OpenCode message-collision/deadlock
-handling. They do not change the default client versions. The stock plugin has
-no qualified automatic upgrade or cross-version rollback path. See
-[releases and installation choices](releases.md).
-
-## Operational limits
-
-- Frontend reconnect restores the conversation view; it does not resume a
-  stopped business task. Use the [checkpoint controls](checkpoint-recovery.md).
-- A stopped task, an unknown external effect and completed business work are
-  distinct states. Reopening a checkpoint does not undo external effects.
-- Integrated DSH Web supports only its bound session. Native uploads, arbitrary
-  sessions, workspace editing and stock DSH tool execution are unavailable.
-- Codex 0.166.0 / 0.171.0 and OpenCode 2.2.5 / 2.2.6 remain opt-in
-  candidates, not complete client
-  compatibility guarantees. The [OpenCode candidate reference](../reference/opencode-v2-candidate.md)
-  lists the supported subset.
-- Provider availability depends on user configuration. Offline tests and example
-  results do not establish that another provider, model, OS or client version works.
-
-See [troubleshooting](troubleshooting.md) for configuration and recovery errors.
+A trusted local operator who may read the selected existing Run can use
+`rpnh net --run RUN_DIR --capability-facts` to print the same metadata-only
+JSON projection as the ordinary native Viewer's capability-facts page.
+No browser, listener, model, writer, request/body inspection or additional
+grant is opened. The explicit Run is required; this is not the independent
+read-HOST interface and accepts no usage, selection, output or Viewer options.
+A nonexistent, inaccessible or changed cut yields an error, not a partial
+report or an automatic retry. Unknown capability, input provenance, live
+availability and model adoption stay unknown. Existing `--execution-report`
+and Viewer behavior are unchanged. For an actual declared-input-to-read
+relationship, the original complete native evidence is still required;
+no new inference is made from names or historical reads.

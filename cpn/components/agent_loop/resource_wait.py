@@ -348,8 +348,7 @@ class ResourceWaitExecutionMixin:
         if (not isinstance(
                     registry_authority, AgentLoopResourceGrantAuthority)
                 or current.state != AgentLoopState.WAITING_RESOURCE
-                or waiting_turn
-                != self.hydrate_current_agent_turn_v1(current)
+                or current.next_turn_sequence < 1
                 or not isinstance(waiting_action, AgentActionRecord)
                 or waiting_action.state != AgentLoopState.WAITING_RESOURCE
                 or waiting_action.tool_name != "request_resource"
@@ -357,8 +356,24 @@ class ResourceWaitExecutionMixin:
                 or not isinstance(waiting_action.result_metadata, Mapping)):
             raise ResourceIntegrityFault(
                 "resource grant lacks its exact waiting loop/turn/action")
+        # Only this exact retained wait consumes its immutable preceding
+        # stored turn. Ordinary current-turn hydration stays TURN_STORED-only.
+        sequence = current.next_turn_sequence - 1
         turn_ref = self.mechanical_lifecycle.turn_ref_for(
-            current.loop_id, waiting_turn.sequence)
+            current.loop_id, sequence)
+        if registry_authority.agent_turn_ref != turn_ref:
+            raise ResourceIntegrityFault(
+                "resource grant crossed its exact waiting turn version")
+        exact = self.mechanical_lifecycle.hydrate_turn(
+            turn_ref,
+            read_response=lambda ref: self.kernel._read_firing_registered(
+                context, ref))
+        if (exact.loop_id != current.loop_id
+                or exact.sequence != sequence
+                or exact.recorded_revision + 1 != current.revision
+                or exact != waiting_turn):
+            raise ResourceIntegrityFault(
+                "resource grant crossed its exact retained waiting turn")
         action_ref = registry_authority.agent_action_ref
         if self.mechanical_lifecycle.hydrate_action(action_ref) != waiting_action:
             raise ResourceIntegrityFault(

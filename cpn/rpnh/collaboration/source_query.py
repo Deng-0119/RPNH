@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, is_dataclass
 import json
 import hashlib
+from pathlib import Path
 import sqlite3
 from typing import Callable
 
@@ -179,14 +180,38 @@ def _missing(row, state):
             'coverage': {'state': state, 'loaded_count': None, 'total_count': None}}
 
 
+def _selected_source_no_longer_open(error, reader, manifest_core):
+    # One already resolved independent native source only. The same manifest
+    # Registry, programming/schema errors, lock contention and unknown OS
+    # errors are not evidence of this transport condition.
+    if (reader.core.task_id == manifest_core.task_id
+            or reader.core.event_store.path == manifest_core.event_store.path):
+        return False
+    if isinstance(error, sqlite3.OperationalError):
+        code = getattr(error, "sqlite_errorcode", None)
+        return type(code) is int and (code & 0xff) == sqlite3.SQLITE_CANTOPEN
+    failed_path = getattr(error, "filename", None)
+    if not isinstance(error, FileNotFoundError) or type(failed_path) is not str:
+        return False
+    failed = Path(failed_path)
+    root = reader.core.run_dir
+    return (failed.is_absolute() and root.is_absolute()
+            and '..' not in failed.parts and '..' not in root.parts
+            and failed.is_relative_to(root))
+
+
 class SourceSetQuery:
-    def __init__(self, manifest_core, resolver: Callable[[str, str], RegistrySourceReader], *, capture_context=None):
+    def __init__(self, manifest_core, resolver: Callable[[str, str], RegistrySourceReader], *,
+                 capture_context=None, isolate_final_source_read_failure=False):
         if not isinstance(manifest_core, _RegistryCore) or not manifest_core.read_only or not callable(resolver):
             raise TypeError('SourceSetQuery needs a read-only manifest Registry and an explicit resolver')
         if capture_context is not None and (not isinstance(capture_context, InvocationContext)
                 or capture_context.task_ref.entity_id != manifest_core.task_id):
             raise TypeError('capture context must be the exact local query-owner Invocation')
+        if type(isolate_final_source_read_failure) is not bool:
+            raise TypeError('late selected source isolation requires a boolean')
         self.core, self.resolve, self.capture_context = manifest_core, resolver, capture_context
+        self._isolate_final_source_read_failure = isolate_final_source_read_failure
 
     def _resolve(self, member, path):
         if path not in member.access_paths:
@@ -281,6 +306,16 @@ class SourceSetQuery:
                 self._check_headers(reader, service, rows[index]['headers'], rows[index]['cut'], member.source_ref.source_id)
             except (SourceAccessChanged, ResourceServiceError, RegistryConflict):
                 rows[index] = _missing(rows[index], 'access_changed')
+            except (FileNotFoundError, sqlite3.OperationalError) as exc:
+                if (not self._isolate_final_source_read_failure
+                        or not _selected_source_no_longer_open(exc, reader, self.core)):
+                    raise
+                # This source no longer has a usable final read. Do not keep
+                # its preliminary disclosure or expose a historical count.
+                rows[index] = _missing({
+                    **rows[index], 'cut': None, 'authority': None,
+                    'authority_head': None,
+                }, 'read_failed')
         document = {'schema_version': OBSERVATION_SCHEMA, 'kind': 'query', 'source_set_ref': source_set_ref.to_dict(),
                     'previous_observation_ref': previous.to_dict() if previous else None, 'supplement_of': None,
                     'dependencies': [], 'query': query, 'sources': rows, 'coverage': _coverage(rows),

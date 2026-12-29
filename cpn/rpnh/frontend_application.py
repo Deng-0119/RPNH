@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import queue
 import re
+from subprocess import Popen
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -70,13 +71,27 @@ class _Session:
     stop_requested_for: str | None = None
     owner_lease: MainSessionOwnerLease | None = None
     owned_main_turn_task_ids: set[str] = field(default_factory=set)
+    # Own exact, directly created Popen objects only. The handle is retained
+    # solely to recognize unchanged original list/status observation; its
+    # mutable process can be replaced without changing the old responsibility.
+    owned_main_direct_processes: list[tuple[Any, Popen]] = field(default_factory=list)
 
 
 class RegistryFrontendApplication:
     """One presentation owner over one canonical MainSession."""
 
     def __init__(self, root: Path, execution: Path, *, resume: bool = False,
-                 frontend: str | None = None) -> None:
+                 frontend: str | None = None,
+                 stable_frontend_messages: bool = False,
+                 dsh_selected_text_agent: bool = False) -> None:
+        if type(dsh_selected_text_agent) is not bool or (
+                dsh_selected_text_agent and (frontend != "dsh" or stable_frontend_messages)):
+            raise ValueError("explicit DSH text selection is a separate ordinary frontend profile")
+        self.dsh_selected_text_agent = dsh_selected_text_agent
+        if type(stable_frontend_messages) is not bool or (
+                stable_frontend_messages and frontend not in {"dsh", "opencode"}):
+            raise ValueError("selected ordinary messages require their supported frontend")
+        self.stable_frontend_messages = stable_frontend_messages
         from cpn.rpnh.main_session import MainSession
         from cpn.rpnh.provider_catalog import provider_manifest_path
         from cpn.rpnh.task_control import TaskControl
@@ -488,14 +503,74 @@ class RegistryFrontendApplication:
         return views
 
     @staticmethod
-    def _matching_handle(control: Any, path: Path | None) -> Any | None:
+    def _matching_handle(control: Any, path: Path | None, *,
+                         tracked=(), observed=None) -> Any | None:
         if path is None:
             return None
-        matches = [control.get(row["task_id"]) for row in control.list()
+        # Stock TaskControl.list/status itself polls every current handle.
+        # An exact unchanged retained handle/process before AND after a
+        # successful list has thus already been observed. Refresh may replace
+        # the process; do not infer a poll for a retired object or on failure.
+        from cpn.rpnh.task_control import TaskControl
+        unchanged = ()
+        if (observed is not None and tracked and type(control) is TaskControl
+                and getattr(control.list, "__func__", None) is TaskControl.list
+                and getattr(control.status, "__func__", None) is TaskControl.status):
+            unchanged = tuple((h, p) for h, p in tracked
+                              if h.process is p and control._tasks.get(h.task_id) is h)
+        rows = control.list()
+        for h, p in unchanged:
+            if h.process is p and control._tasks.get(h.task_id) is h:
+                observed.append(p)
+        matches = [control.get(row["task_id"]) for row in rows
                    if Path(row["run_dir"]).resolve() == path.resolve()]
         if len(matches) > 1:
             raise FrontendError("ambiguous_owner", "Multiple task handles match one Registry attempt.")
         return matches[0] if matches else None
+
+    @staticmethod
+    def _remember_main_direct(state: _Session, handle: Any) -> None:
+        # Called only on a successful fresh start or RESUME_STARTED. No
+        # adoption from the Registry, a lookup, a PID, or a detached handle.
+        process = handle.process
+        if (isinstance(process, Popen) and type(process.returncode) is not int
+                and not any(p is process for _, p in state.owned_main_direct_processes)):
+            state.owned_main_direct_processes.append((handle, process))
+
+    @staticmethod
+    def _observed_main_poll(handle: Any, observed: list) -> Any:
+        # The original logical decision still performs its original poll
+        # (including its original exception semantics).
+        process = handle.process
+        observed.append(process)
+        return process.poll()
+
+    @staticmethod
+    def _drain_main_direct(state: _Session, observed=()) -> None:
+        retained = []
+        for handle, process in state.owned_main_direct_processes:
+            if type(process.returncode) is int:
+                continue
+            if not any(p is process for p in observed):
+                try:
+                    process.poll()
+                except Exception:
+                    # Physical observation unknown; no logical failure/stop,
+                    # no new authority or fallback, keep the exact responsibility.
+                    pass
+            if type(process.returncode) is not int:
+                retained.append((handle, process))
+        state.owned_main_direct_processes[:] = retained
+
+    def _finish_main_direct_observation(self, state: _Session, observed,
+                                        primary: BaseException | None) -> None:
+        try:
+            self._drain_main_direct(state, observed)
+        except BaseException:
+            # Do not replace an already propagating original interruption or
+            # business exception. Otherwise preserve the actual interruption.
+            if primary is None:
+                raise
 
     def submit(
             self, sid: str, text: str, key: str, *, kind: str | None = None,
@@ -557,17 +632,22 @@ class RegistryFrontendApplication:
             if spec.run_dir.exists() and any(spec.run_dir.iterdir()):
                 raise FrontendError("unknown_outcome", "An unowned attempt exists; no automatic replay.")
             started = state.main_control.start(spec)
+            self._remember_main_direct(state, started)
             state.owned_main_turn_task_ids.add(started.task_id)
         state.failure = None
         return ordinal
 
     def tick(self) -> None:
         for state in self._sessions.values():
+            observed = []
+            primary = None
             try:
                 snap = state.session.active_turn_snapshot()
                 if snap is None:
                     continue
-                handle = self._matching_handle(state.main_control, snap.attempt_path)
+                handle = self._matching_handle(
+                    state.main_control, snap.attempt_path,
+                    tracked=state.owned_main_direct_processes, observed=observed)
                 owned = (
                     handle is not None
                     and handle.task_id in state.owned_main_turn_task_ids)
@@ -577,11 +657,11 @@ class RegistryFrontendApplication:
                     state.owned_main_turn_task_ids.discard(handle.task_id)
                     state.failure = None
                 elif (snap.state == "running" and owned
-                        and handle.process.poll() is not None):
+                        and self._observed_main_poll(handle, observed) is not None):
                     if state.session.reconcile_active_turn().state == "running":
                         state.session.fail_active_turn()
                 elif snap.state in {"accepted", "pending_start", "running"} and (
-                        not owned or handle.process.poll() is not None):
+                        not owned or self._observed_main_poll(handle, observed) is not None):
                     state.failure = "reconciliation_required"
                 elif (snap.state == "running" and owned
                         and state.failure == "reconciliation_required"):
@@ -592,6 +672,12 @@ class RegistryFrontendApplication:
                     state.failure = None
             except Exception:
                 state.failure = "reconciliation_required"  # Never provider exception text.
+            except BaseException as exc:
+                primary = exc
+                raise
+            finally:
+                # Also runs in the idle, paused, and failed original paths.
+                self._finish_main_direct_observation(state, observed, primary)
 
     def abort(self, sid: str) -> bool:
         from cpn.rpnh.registry.main_thread import MainThreadAuthorityError
@@ -663,7 +749,8 @@ class RegistryFrontendApplication:
             / ("frontend-agent-" + stable_id(key)))
         handle = self._matching_handle(session.task_control, run_dir)
         if handle is not None:
-            if handle.spec.prompt != text or handle.kind != "single_agent":
+            if (handle.spec.prompt != text or handle.kind != "single_agent"
+                    or getattr(handle.spec, "selected_text_inputs", ())):
                 raise FrontendError("request_conflict", "This agent request identity has different input.")
         else:
             links = session._main_thread._ordered_documents(session._registry_core, "main_child_registry_link/v1")
@@ -683,17 +770,196 @@ class RegistryFrontendApplication:
                 execution_config_path=session.execution_config_path,
                 max_attempts_per_stage=runtime.max_turns_per_node,
                 max_parallel_nodes=runtime.max_parallel_nodes,
-                owner_statement="RPNH application authorized independent agent"))
+                owner_statement="RPNH application authorized independent agent",
+                stable_message_session=(sid if self.stable_frontend_messages else None)))
         session._index_child_registry(handle, run_dir=run_dir, origin_main_turn_ref=None)
         return {"task_id": handle.task_id, "kind": handle.kind, "status": "launch_registered_not_terminal"}
+
+    def selected_text_request_receipt(self, sid: str, request_id: str) -> dict[str, Any]:
+        """Observe one original selected-text launch, not a command or task start."""
+        from cpn.rpnh.frontend_selected_request import (
+            observe_selected_text_request, unknown_selected_text_request,
+        )
+        # Explicit identity syntax is the original frontend contract. No model
+        # configuration is consulted by this read, including on owner reopen.
+        key = request_identity("", None, {}, request_id)
+        if (self.frontend != "dsh" or not self.dsh_selected_text_agent
+                or self.stable_frontend_messages):
+            return unknown_selected_text_request(request_id)
+        try:
+            state = self._get(sid)
+            def held():
+                if self._get(sid) is not state:
+                    raise ValueError("bound session changed")
+                state.session._assert_owner_lease()
+            held()
+            return observe_selected_text_request(
+                state.session, request_id, stable_id(key), held=held)
+        except Exception:
+            # Observation is unavailable; neither existence nor nonexecution
+            # may be inferred from authorization, topology or IO errors.
+            return unknown_selected_text_request(request_id)
+
+    def _launch_dsh_selected_text_agent(
+            self, sid: str, text: str, key: str, selected_text_inputs, *,
+            selection_id: str | None, reasoning_effort: str | None,
+    ) -> dict[str, str]:
+        """The explicit DSH presentation path adopts the original independent Worker.
+        Existing TaskControl spec/manifest and original parent registration are
+        the durable snapshot. No browser upload store, path reads or new owner.
+        """
+        from cpn.rpnh.agent_tasks import AgentStage, AgentTaskSpec
+        from cpn.rpnh.ordinary_selected_files import SelectedLocalTextInput
+        from cpn.rpnh.task_control import _task_manifest_paths, _read_task_document
+        if (self.frontend != "dsh" or not self.dsh_selected_text_agent
+                or self.stable_frontend_messages):
+            raise FrontendError("selected_text_unavailable", "The explicit DSH text Agent profile is not selected.", 400)
+        if (not isinstance(key, str) or not key.startswith("explicit:")
+                or not isinstance(text, str) or not text.strip()
+                or type(selected_text_inputs) is not tuple or not selected_text_inputs
+                or any(type(item) is not SelectedLocalTextInput for item in selected_text_inputs)):
+            raise FrontendError("invalid_selected_text", "An explicit text task identity, prompt and selected files are required.", 400)
+        session = self._get(sid).session
+        session._assert_owner_lease()
+        self._check_model(session)
+        current = self._profiles_by_path.get(session.execution_config_path)
+        if current is None:
+            raise FrontendError("selection_unavailable", "The current RPNH profile is unavailable.")
+        selected = self._profile(selection_id or current.selection_id,
+                                 current.reasoning_effort if selection_id is None and reasoning_effort is None else reasoning_effort)
+        if self._execution_identity(selected.path) != self._initial_identities[selected.path]:
+            raise FrontendError("selection_drift", "The selected RPNH profile changed before execution.")
+        run_dir = session.child_path_root / "tasks" / "runs" / ("frontend-agent-" + stable_id(key))
+        control = session.task_control
+        # The same original frontend identity must never bind a plain task or
+        # a different immutable selected file order/body/profile.
+        handle = self._matching_handle(control, run_dir)
+        if handle is not None:
+            spec = handle.spec
+            if (handle.kind != "single_agent" or spec.prompt != text
+                    or spec.selected_text_inputs != selected_text_inputs
+                    or Path(spec.execution_config_path).resolve() != selected.path
+                    or spec.stable_message_session is not None):
+                raise FrontendError("request_conflict", "This explicit agent identity already has different input or model selection.")
+        else:
+            relative = session.relative_child_path(run_dir)
+            links = session._main_thread._ordered_documents(session._registry_core, "main_child_registry_link/v1")
+            if run_dir.exists() or any(doc.get("registry_relative_path") == relative for _, doc in links):
+                raise FrontendError("unknown_outcome", "An agent Registry lacks its launch handle; reconcile the original request.")
+            # Reuse the mature scheduled-slot unpaired spec observation. The
+            # original controller can write a spec before its durable manifest.
+            # Only this selected parent's unpaired final specs are inspected;
+            # do not open child sources or all paired task bodies a second time.
+            # TaskControl still owns the authoritative inventory/write check.
+            manifests = {path.name for path in _task_manifest_paths(control.root)}
+            if manifests - {f"{task_id}.json" for task_id in control._tasks}:
+                raise FrontendError("unknown_outcome", "An original task identity is not in the current handle projection; reconcile it.")
+            specs = control.root / "specs"
+            if specs.is_symlink():
+                raise FrontendError("unknown_outcome", "Original task spec storage is not the current controller directory.")
+            for path in specs.glob("*.json"):
+                if path.name not in manifests:
+                    try:
+                        raw, _ = _read_task_document(path, limit=16 * 1024 * 1024)
+                        orphan = AgentTaskSpec.from_worker_document(raw, document_root=path.parent)
+                    except (OSError, TypeError, ValueError):
+                        raise FrontendError("unknown_outcome", "An unpaired original task spec must be reconciled before reusing this request.") from None
+                    if orphan.run_dir.resolve() == run_dir.resolve():
+                        raise FrontendError("unknown_outcome", "An original selected task spec lacks a launch handle; do not replay.")
+            selected = self._select_profile(session, selected.selection_id, selected.reasoning_effort)
+            from cpn.llm_adapters import load_llm_execution_selection
+            selection = load_llm_execution_selection(session.execution_config_path)
+            settings, _ = session._plugin_settings(
+                {"user_input": session._selected_task_capabilities(selection)}, scope="child_task")
+            runtime = selection.runtime_policy
+            try:
+                spec = AgentTaskSpec(
+                    **settings, run_dir=run_dir, prompt=text,
+                    stages=(AgentStage("worker", "Complete the requested task and return its result."),),
+                    selected_text_inputs=selected_text_inputs,
+                    execution_config_path=session.execution_config_path,
+                    max_attempts_per_stage=runtime.max_turns_per_node,
+                    max_parallel_nodes=runtime.max_parallel_nodes,
+                    owner_statement="RPNH application authorized independent agent")
+            except (TypeError, ValueError):
+                raise FrontendError("invalid_selected_text", "The selected materials require the existing ordinary independent text Worker profile.", 400) from None
+            try:
+                handle = control.start(spec)
+            except ValueError as exc:
+                if str(exc) == "selected local text worker spec exceeds controller read limit":
+                    raise FrontendError("selected_text_too_large", "The selected text Worker specification exceeds the existing controller limit.", 413) from None
+                raise
+        session._index_child_registry(handle, run_dir=run_dir, origin_main_turn_ref=None)
+        return {"task_id": handle.task_id, "kind": handle.kind,
+                "status": "launch_registered_not_terminal"}
+
+    def _main_message(self, state: _Session, arguments: str, *,
+                      selection_id: str | None,
+                      reasoning_effort: str | None) -> dict[str, Any]:
+        """One explicit DSH human message to the existing live main.run owner."""
+        if self.frontend != "dsh":
+            raise FrontendError("main_message_not_dsh", "This command is available only in the bound DSH frontend.", 400)
+        if selection_id is not None or reasoning_effort is not None:
+            raise FrontendError("main_message_selection_override", "A current main message cannot select another model or effort.", 400)
+        # Consume only one delimiter after the explicit id. The remaining text,
+        # including additional space, quotes and newlines, is the original body.
+        parts = re.fullmatch(r"([1-9][0-9]*)[ \t]+([A-Za-z0-9._:-]{1,160})[ \t]([\s\S]*)", arguments)
+        if parts is None or not parts[3].strip():
+            raise FrontendError("invalid_main_message", "Usage: /rpnh-main-message TURN_ORDINAL UNIQUE_ID TEXT", 400)
+        ordinal, identity, body = parts.groups()
+        session = state.session
+        session._assert_owner_lease()
+        snap = session.active_turn_snapshot()
+        if snap is None or snap.state != "running" or str(snap.ordinal) != ordinal or snap.attempt_path is None:
+            raise FrontendError("main_message_not_current", "Choose the exact currently running main turn; no message was sent.")
+        handle = self._matching_handle(state.main_control, snap.attempt_path)
+        if (handle is None or handle.task_id not in state.owned_main_turn_task_ids
+                or handle.kind != "single_agent" or len(handle.spec.stages) != 1
+                or handle.spec.stages[0].stage_id != "main"
+                or handle.process.poll() is not None):
+            raise FrontendError("main_message_owner_unavailable", "No exact live locally owned main-turn worker is available; no message was sent.")
+        if state.stop_requested_for == handle.task_id:
+            raise FrontendError("main_message_stop_pending", "A stop was already requested for this main turn; no message was sent.")
+        # The caller's stable identity is scoped to the explicit current
+        # ordinal and native owner command; never the UI/RPC correlation UUID.
+        native_id = f"dsh:main-message:{ordinal}:{identity}"
+        reply = state.main_control.message(
+            handle.task_id, body, target="main.run", command_id=native_id)
+        result = reply["result"]
+        # Exact original reply facts only. Native ERROR may follow a write;
+        # do not export raw reason/provider internals or invent delivery.
+        return {"turn_ordinal": snap.ordinal, "command_id": reply["command_id"],
+                "status": reply["status"],
+                "message_ref": result.get("message_ref") if isinstance(result, Mapping) else None,
+                "result_ref": result.get("result_ref") if isinstance(result, Mapping) else None,
+                "observation": "native_submission_reply",
+                "delivery_observed": False}
 
     def command(
             self, sid: str, name: str, arguments: str, key: str, *,
             selection_id: str | None = None,
             reasoning_effort: str | None = None,
+            message_reference: dict | None = None,
+            selected_text_inputs=None,
     ) -> Any:
+        if name == "rpnh-agent-text-files":
+            if message_reference is not None or selected_text_inputs is None:
+                raise FrontendError("invalid_selected_text", "Use the explicit DSH selected text Agent entry.", 400)
+            return self._launch_dsh_selected_text_agent(
+                sid, arguments, key, selected_text_inputs, selection_id=selection_id,
+                reasoning_effort=reasoning_effort)
+        if selected_text_inputs is not None:
+            raise FrontendError("unsupported_command_input", "Selected text requires its explicit DSH new Agent operation.", 400)
         import shlex
+        from .stable_frontend_messages import explicit_from_key, is_selected_message_action
+        chosen_message = self.stable_frontend_messages and is_selected_message_action(name, arguments)
+        if message_reference is not None and not chosen_message:
+            raise FrontendError("unsupported_command_input", "Message reference requires its selected profile.", 400)
         state = self._get(sid)
+        if name == "rpnh-main-message":
+            return self._main_message(state, arguments,
+                                      selection_id=selection_id,
+                                      reasoning_effort=reasoning_effort)
         session = state.session
         current = self._profiles_by_path.get(session.execution_config_path)
         if current is None:
@@ -709,8 +975,14 @@ class RegistryFrontendApplication:
                 raise FrontendError("invalid_arguments", "rpnh-help takes no arguments.", 400)
             return {"commands": ["rpnh-tasks", "rpnh-task ID status|result|stop|resume|reopen CHECKPOINT_VERSION [:: REASON]|checkpoints|net|message",
                                  "rpnh-net [--show-resources|--resources-only]", "rpnh-agent TEXT",
-                                 "rpnh-workflow TEXT", "rpnh-resume", "rpnh-rollback", "rpnh-send UNIQUE_ID TEXT"],
-                    "notice": "Identical unkeyed prompts are one request per session. Command observations are not agent answers."}
+                                 "rpnh-workflow TEXT", "rpnh-resume", "rpnh-rollback", "rpnh-send UNIQUE_ID TEXT"]
+                                 + (["rpnh-main-message TURN_ORDINAL UNIQUE_ID TEXT"] if self.frontend == "dsh" else []),
+                    "notice": "Identical unkeyed prompts are one request per session. Command observations are not agent answers.",
+                    **({"selected_message_profile": {
+                        "prepare": "rpnh-task ID message-prepare with explicit request identity",
+                        "submit": "rpnh-task ID message [TARGET :: ]TEXT with the same identity and messageReference",
+                        "read": "rpnh-task ID message-receipt [TARGET :: ]TEXT with the original messageReference"
+                    }} if self.stable_frontend_messages else {})}
         if name in {"rpnh-workflow", "rpnh-send"}:
             selected = self._select_profile(
                 session, selected.selection_id,
@@ -753,6 +1025,35 @@ class RegistryFrontendApplication:
                 return self._net(state, task_id, tuple(flags))
             if action == "checkpoints" and not flags:
                 return session.task_control.checkpoints(task_id)
+            if chosen_message and action == "message-prepare":
+                if flags or message_reference is not None:
+                    raise FrontendError("invalid_arguments", "Preparation takes one explicit identity and no message body.", 400)
+                try:
+                    return session.task_control.prepare_selected_message(
+                        task_id, session=sid, request_id=explicit_from_key(key))
+                except (TypeError, ValueError, RuntimeError, OSError):
+                    raise FrontendError("selected_message_unavailable", "The selected original owner reference is unavailable.", 409) from None
+            if chosen_message and action in {"message", "message-receipt"}:
+                if type(message_reference) is not dict:
+                    raise FrontendError("selected_message_reference_required", "Prepare and retain the actual message reference before submitting.", 400)
+                fields = arguments.split(maxsplit=2)
+                if len(fields) != 3 or not fields[2].strip():
+                    raise FrontendError("invalid_arguments", "A selected message needs its original text.", 400)
+                payload = fields[2]
+                target = None
+                if " :: " in payload:
+                    target, payload = payload.split(" :: ", 1)
+                    target = target.strip()
+                try:
+                    query_id = explicit_from_key(key)
+                    if action == "message":
+                        return session.task_control.selected_message(
+                            task_id, payload, session=sid, request_id=query_id,
+                            reference=message_reference, target=target)
+                    return session.task_control.selected_message_receipt(
+                        task_id, payload, session=sid, reference=message_reference, target=target)
+                except (TypeError, ValueError, RuntimeError, OSError):
+                    raise FrontendError("selected_message_unavailable", "The original selected message outcome is unavailable; do not change its identity.", 409) from None
             if action == "message":
                 fields = arguments.split(maxsplit=2)
                 if len(fields) != 3 or not fields[2].strip():
@@ -818,6 +1119,7 @@ class RegistryFrontendApplication:
                 raise FrontendError("owner_unavailable", "The paused main turn has no exact launch handle.")
             result = state.main_control.resume(handle.task_id)
             if result.get("status") == "RESUME_STARTED":
+                self._remember_main_direct(state, handle)
                 state.owned_main_turn_task_ids.add(handle.task_id)
                 state.stop_requested_for = None
                 state.failure = None
@@ -830,33 +1132,42 @@ class RegistryFrontendApplication:
         deadline = time.monotonic() + timeout
         pending: list[_Session] = []
         for sid, state in self._sessions.items():
+            observed = []
+            primary = None
             try:
-                snap = state.session.active_turn_snapshot()
-            except MainThreadAuthorityError:
-                self.abort(sid)
+                try:
+                    snap = state.session.active_turn_snapshot()
+                except MainThreadAuthorityError:
+                    self.abort(sid)
+                    pending.append(state)
+                    continue
+                if snap is None:
+                    continue
+                handle = self._matching_handle(
+                    state.main_control, snap.attempt_path,
+                    tracked=state.owned_main_direct_processes, observed=observed)
+                owned = (
+                    handle is not None
+                    and handle.task_id in state.owned_main_turn_task_ids)
+                if snap.state == "terminal" and owned:
+                    state.session.reconcile_active_turn()
+                    state.owned_main_turn_task_ids.discard(handle.task_id)
+                    continue
+                if snap.state == "stopped_by_owner":
+                    continue
+                if not owned:
+                    state.failure = "reconciliation_required"
+                    continue
+                reply = state.main_control.stop(handle.task_id, startup_safe=True)
+                if reply.get("status") not in {
+                        "STOP_REQUESTED", "STARTUP_STOP_REQUESTED", "ALREADY_EXITED"}:
+                    state.failure = "reconciliation_required"
                 pending.append(state)
-                continue
-            if snap is None:
-                continue
-            handle = self._matching_handle(
-                state.main_control, snap.attempt_path)
-            owned = (
-                handle is not None
-                and handle.task_id in state.owned_main_turn_task_ids)
-            if snap.state == "terminal" and owned:
-                state.session.reconcile_active_turn()
-                state.owned_main_turn_task_ids.discard(handle.task_id)
-                continue
-            if snap.state == "stopped_by_owner":
-                continue
-            if not owned:
-                state.failure = "reconciliation_required"
-                continue
-            reply = state.main_control.stop(handle.task_id, startup_safe=True)
-            if reply.get("status") not in {
-                    "STOP_REQUESTED", "STARTUP_STOP_REQUESTED", "ALREADY_EXITED"}:
-                state.failure = "reconciliation_required"
-            pending.append(state)
+            except BaseException as exc:
+                primary = exc
+                raise
+            finally:
+                self._finish_main_direct_observation(state, observed, primary)
 
         while pending and time.monotonic() < deadline:
             self.tick()
@@ -872,11 +1183,33 @@ class RegistryFrontendApplication:
                 remaining.append(state)
             pending = remaining
             if pending:
-                time.sleep(0.05)
+                remaining_time = deadline - time.monotonic()
+                if remaining_time > 0:
+                    time.sleep(min(0.05, remaining_time))
         if pending:
             raise FrontendError(
                 "checkpoint_timeout",
                 "Active main turns did not reach a Registry checkpoint before frontend shutdown.",
+                500,
+            )
+
+        # The original logical checkpoint obligation is finished. Only the
+        # own exact direct physical responsibility may remain. Never tick,
+        # get/list, open a Registry, or signal a task in this physical phase.
+        while any(state.owned_main_direct_processes
+                  for state in self._sessions.values()):
+            remaining_time = deadline - time.monotonic()
+            if remaining_time > 0:
+                time.sleep(min(0.05, remaining_time))
+            for state in self._sessions.values():
+                self._drain_main_direct(state)
+            if time.monotonic() >= deadline:
+                break
+        if any(state.owned_main_direct_processes
+               for state in self._sessions.values()):
+            raise FrontendError(
+                "owned_worker_exit_unconfirmed",
+                "An owned direct main-turn worker's exit was not confirmed before frontend shutdown.",
                 500,
             )
 
@@ -888,6 +1221,14 @@ class RegistryFrontendApplication:
                        "enabled_transitions", "active_firings", "terminal_evidence_count",
                        "final_result_index_count", "actual_model_call_counts"}
             result["registry"] = {k: v for k, v in row["registry"].items() if k in allowed}
+        observation = row.get("status_observation")
+        if isinstance(observation, Mapping) and observation.get("owner_snapshot") == "unavailable":
+            basis = observation.get("registry_basis")
+            if ((basis == "same_call_prior_read" and bool(result.get("registry")))
+                    or (basis == "unavailable" and "registry" not in result)):
+                result["status_observation"] = {
+                    "owner_snapshot": "unavailable", "registry_basis": basis,
+                }
         return result
 
 
@@ -897,6 +1238,7 @@ class FrontendGateway:
     METHODS = frozenset({
         "configuration", "snapshot", "select_model",
         "create_session", "submit", "abort", "command",
+        "selected_text_request_receipt",
     })
 
     def __init__(self, factory: Callable[[], Any], *, on_change: Callable[[], None] | None = None,
@@ -951,18 +1293,22 @@ class FrontendGateway:
                     continue
                 try:
                     value = getattr(app, name)(*args, **kwargs)
-                    # Reads and model selection do not advance execution.
-                    # Periodic reconciliation remains an owner activity.
-                    if name not in {"configuration", "snapshot", "select_model"}:
-                        app.tick()
-                        next_tick = time.monotonic() + self._interval
-                    if name == "snapshot" and not args and not kwargs:
-                        # This owner turn has already projected the full v1 view.
-                        # Compare that observation, not a second immediate read.
-                        # No result is reused across requests or periodic ticks.
-                        self._changed_value(value)
-                    else:
-                        self._changed(app)
+                    # The narrow selected request receipt is purely
+                    # observational. Never immediately tick, project a snapshot,
+                    # publish, or reset the existing periodic tick deadline.
+                    if name != "selected_text_request_receipt":
+                        # Reads and model selection do not advance execution.
+                        # Periodic reconciliation remains an owner activity.
+                        if name not in {"configuration", "snapshot", "select_model"}:
+                            app.tick()
+                            next_tick = time.monotonic() + self._interval
+                        if name == "snapshot" and not args and not kwargs:
+                            # This owner turn has already projected the full v1 view.
+                            # Compare that observation, not a second immediate read.
+                            # No result is reused across requests or periodic ticks.
+                            self._changed_value(value)
+                        else:
+                            self._changed(app)
                 except FrontendError as exc:
                     result.set_exception(exc)
                 except Exception:

@@ -70,14 +70,52 @@ def _optional_workspace_runner(interruption_requested=None):
 
 def _agent_context_policy(input_port):
     from cpn.components.agent_loop.compact import ContextReductionSettings
-    from cpn.rpnh.runtime_policy import runtime_policy_from_document
+    from cpn.rpnh.runtime_policy import (
+        runtime_policy_from_document, REGISTERED_INPUT_HISTORY_FIELD,
+        REGISTRY_CATALOG_DELIVERY_FIELD, MCP_SEMANTIC_MIRROR_FIELD,
+        DELEGATED_LEAF_CAPABILITY_FIELD,
+    )
     execution = getattr(input_port, "execution_policy", None)
-    runtime = runtime_policy_from_document(
-        execution.get("runtime") if isinstance(execution, Mapping) else None)
+    document = execution.get("runtime") if isinstance(execution, Mapping) else None
+    # The new profile explicitly selects one current private stock route.
+    # Neither unknown caller policies nor public/registered provider routes
+    # acquire this optional representation by having a similar attribute.
+    if (isinstance(document, Mapping) and
+            (REGISTERED_INPUT_HISTORY_FIELD in document or REGISTRY_CATALOG_DELIVERY_FIELD in document
+             or MCP_SEMANTIC_MIRROR_FIELD in document or DELEGATED_LEAF_CAPABILITY_FIELD in document)):
+        from cpn.llm_adapters.factory import BoundLLMInputPort
+        from cpn.llm_adapters.local_process import LocalProcessInputPort
+        from cpn.components.execution_services import _RegisteredOptionalInputBinding
+        # Inspect only the original per-firing binding. Submissions still
+        # use that binding for accounting, interruption and registration.
+        bound = (input_port.input_port
+                 if type(input_port) is _RegisteredOptionalInputBinding else input_port)
+        if (type(bound) is not BoundLLMInputPort
+                or type(bound._port) is not LocalProcessInputPort
+                or execution.get("adapter_kind") != "local_process"
+                or execution.get("normal_history_reasoning_replay", False) is not False
+                or hasattr(bound, "_public_identity_bytes")):
+            if DELEGATED_LEAF_CAPABILITY_FIELD in document:
+                raise ValueError("selected delegated leaf requires the stock private local route")
+            if MCP_SEMANTIC_MIRROR_FIELD in document:
+                raise ValueError("selected MCP semantic mirror requires the stock private local route")
+            if REGISTRY_CATALOG_DELIVERY_FIELD in document:
+                raise ValueError("selected registry catalog delivery requires the stock private local route")
+            raise ValueError("selected registered input history requires the stock private local route")
+        runtime = runtime_policy_from_document(document, allow_registered_input_history=True,
+            allow_registry_catalog_delivery=True, allow_mcp_semantic_mirror=True,
+            allow_delegated_leaf_capability=True)
+    else:
+        runtime = runtime_policy_from_document(document)
     return (
         ContextReductionSettings(
-            tool_output_byte_limit=(
-                runtime.context_tool_output_byte_limit)),
+            tool_output_byte_limit=runtime.context_tool_output_byte_limit,
+            **({"registered_input_history_mode": runtime.context_registered_input_history_mode}
+               if runtime.context_registered_input_history_mode is not None else {}),
+            **({"registry_catalog_delivery_mode": runtime.context_registry_catalog_delivery_mode}
+               if runtime.context_registry_catalog_delivery_mode is not None else {}),
+            **({"mcp_semantic_mirror_mode": runtime.context_mcp_semantic_mirror_mode}
+               if runtime.context_mcp_semantic_mirror_mode is not None else {})),
         runtime.context_pressure_trigger_ratio,
     )
 

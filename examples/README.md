@@ -146,3 +146,8 @@ The Viewer supports zoom, pan and node/arc inspection; its brief Overview shows 
 The [complete example](multiuser_release_handoff/README.md) follows four controlled participants with independent Tasks, Registries and private agent PNs, plus a separate fifth Source Registry for resource control. Native checkpoint restoration completed v2, SQL, the QA checklist, incident and final handoffs; the final read-only audit passed 98/98 required checks. Source is not an agent. Original failures and two optional UNKNOWN history-coverage checks remain explicit.
 
 [Actual role PNs and Source details](multiuser_release_handoff/figures/README.md) · [Original task and run prerequisites](multiuser_release_handoff/RUNNING.md) · [Exact historical results and limits](multiuser_release_handoff/RESULTS.md). New model runs require authorization; this is not an official benchmark score, deployment or executed rollback validation.
+
+
+## Python 3.14 migration review (0.4.0 actual business example)
+
+[PYMIG-314](pymig_314/README.md) records an actual ordinary local Worker task on frozen 0.4.0 media: independently reviewed 11/12, with one historical warning omitted, and original deliverable registered and read back. This is not a baseline efficiency comparison or a model-free fixture.

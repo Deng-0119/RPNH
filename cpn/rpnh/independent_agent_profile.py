@@ -17,7 +17,7 @@ class IndependentAgentProfile:
     skill_text: str | None = field(default=None, repr=False)
 
     @classmethod
-    def load(cls, path: Path):
+    def load(cls, path: Path, *, expected_name: str | None = None):
         with path.open("rb") as stream:
             doc = tomllib.load(stream)
         required = {"name", "instruction", "managed_tools"}
@@ -26,6 +26,8 @@ class IndependentAgentProfile:
         name, tools = doc["name"], doc["managed_tools"]
         if not isinstance(name, str) or re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) is None:
             raise ValueError("profile name must be a lowercase identifier")
+        if expected_name is not None and name != expected_name:
+            raise ValueError("Agent name does not match selected profile")
         if (not isinstance(tools, list) or any(not isinstance(t, str) or not t for t in tools)
                 or len(tools) != len(set(tools))):
             raise ValueError("managed_tools must list distinct names selected by this HOST")

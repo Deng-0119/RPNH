@@ -128,6 +128,10 @@ def load_read_host_config(path: Path | str) -> ReadHostConfiguration:
             _object(document, ('schema_version', 'purpose', 'sources'), ('limits', 'source_set'))
         elif document.get('schema_version') == HIERARCHY_CONFIG_SCHEMA:
             _object(document, ('schema_version', 'purpose', 'sources', 'hierarchy'), ('limits', 'source_set'))
+        elif document.get('schema_version') == 'rpnh/registry_read_host_config/v3':
+            _object(document, ('schema_version', 'purpose', 'sources'), ('limits',))
+            if type(document['sources']) is not list or len(document['sources']) != 1:
+                raise _invalid()
         else:
             raise _invalid()
         limits_data = document.get('limits', {})
@@ -139,6 +143,11 @@ def load_read_host_config(path: Path | str) -> ReadHostConfiguration:
                 or not 1 <= len(document['sources']) <= limits.max_sources):
             raise _invalid()
         schemas, types, paths = registry_read_schema_data()
+        selected_catalog = DEFAULT_TYPED_READER_CATALOG
+        if document['schema_version'] == 'rpnh/registry_read_host_config/v3':
+            from .selected_execution_review import SelectedExecutionReaderCatalog, selected_schema_data
+            schemas, types, paths = selected_schema_data(schemas, types, paths)
+            selected_catalog = SelectedExecutionReaderCatalog()
         catalog = SchemaCatalog(schemas=schemas, types=types, schema_paths=paths)
         caller = 'uid:' + str(os.geteuid())
         sources, authorities, selections = {}, {}, []
@@ -190,7 +199,7 @@ def load_read_host_config(path: Path | str) -> ReadHostConfiguration:
         # The owned file supplies trusted ceilings, not default-filled request restrictions.
         request = ReadSessionRequest(selection, document['purpose'])
         binding = RegistryReadHostBinding(caller, resolve, ExistingReadAuthorityProvider(authorities),
-            DEFAULT_TYPED_READER_CATALOG, limits, source_set_resolver)
+            selected_catalog, limits, source_set_resolver)
         return ReadHostConfiguration(request, binding)
     except RegistryReadSessionError:
         raise

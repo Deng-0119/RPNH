@@ -287,7 +287,7 @@ def read_plugin_metadata(text):
     return value
 
 
-def _selection_diagnostics(selected, observations):
+def _selection_diagnostics(selected, observations, document):
     """Compare already-read inert declarations; never decide execution admission."""
     checks = []
     for choice in selected:
@@ -322,9 +322,16 @@ def _selection_diagnostics(selected, observations):
         checks.append({"entry_point": choice["entry_point"], "name": choice["name"],
                        "version": choice["version"], "status": status, "reason": reason,
                        "mismatched_fields": fields})
-    expected_api = API_VERSION_V2 if selected and "binding_revision" in selected[0] else API_VERSION
+    configuration_schema = None if document is None else document["schema_version"]
+    versioned = configuration_schema == CONFIG_VERSION_V2
+    expected_api = API_VERSION_V2 if versioned else API_VERSION
+    declared = {"state": "declared_only", "configuration_schema": configuration_schema,
+                "catalog_revision": document["catalog_revision"] if versioned else None,
+                "bindings": [{key: row.get(key) for key in
+                              ("entry_point", "name", "version", "binding_revision")}
+                             for row in selected]}
     return {"evidence_scope": "inert_metadata_only", "expected_api_contract": expected_api,
-            "checks": checks}
+            "checks": checks, "configured_selection": declared}
 
 
 def inspect_plugins(document=None, *, diagnose_selection=False):
@@ -377,7 +384,7 @@ def inspect_plugins(document=None, *, diagnose_selection=False):
     report = {"schema_version": "rpnh/plugin_inspection/v1", "plugins": rows,
         "note": "No factory imported. Inert declarations and selected versions are not factory verification or HOST binding; wheel SHA is unknown."}
     if diagnose_selection:
-        report["selection_diagnostics"] = _selection_diagnostics(selected, observations)
+        report["selection_diagnostics"] = _selection_diagnostics(selected, observations, document)
     return report
 
 

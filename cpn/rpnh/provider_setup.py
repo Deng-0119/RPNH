@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
@@ -366,16 +367,179 @@ def _render(document: Mapping[str, Any]) -> dict[str, bytes]:
     return outputs
 
 
-def _write_atomic(path: Path, payload: bytes) -> None:
+def _file_stamp(value: os.stat_result) -> tuple[int, ...]:
+    return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+            value.st_mtime_ns, value.st_ctime_ns, value.st_uid, value.st_gid,
+            value.st_nlink)
+
+
+def _fd_stamp(stream: Any) -> tuple[int, ...] | None:
+    try:
+        return _file_stamp(os.fstat(stream.fileno()))
+    except OSError:
+        # Auxiliary metadata never prevents the original body read.
+        return None
+
+
+def _read_with_stamp(path: Path) -> tuple[bytes, tuple[int, ...] | None]:
+    with path.open("rb") as stream:
+        first = _fd_stamp(stream)
+        body = stream.read()
+        last = _fd_stamp(stream)
+    return body, first if first is not None and first == last else None
+
+
+def _lstat_or_none(path: Path) -> tuple[int, ...] | None:
+    try:
+        return _file_stamp(path.lstat())
+    except OSError:
+        return None
+
+
+def _ordinary_private_directory(path: Path) -> bool:
+    # The optimization is only for a normal direct, owner-private POSIX
+    # generated-output scope, not a general directory/ACL/permission test.
+    try:
+        if os.name != "posix" or path.resolve(strict=True) != path:
+            return False
+        directory = path.lstat()
+        return (stat.S_ISDIR(directory.st_mode) and
+                stat.S_IMODE(directory.st_mode) in (0o700, 0o500) and
+                directory.st_uid == os.geteuid() and directory.st_gid == os.getegid())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _same_observed_leaf(root: Path, path: Path, observed: tuple[int, ...] | None) -> bool:
+    # No second body read. At the original writer position use only the
+    # actual same-object observation and genuine private direct path. Scope
+    # equivalence is the ordinary selected local configuration contract;
+    # alternate directory/owner/mode, aliases, changed or unavailable facts
+    # fall back to the original writer. This is not a promise of writable
+    # directory, future permissions, arbitrary ACL/umask/FS or concurrency.
+    if observed is None or os.name != "posix":
+        return False
+    _, _, mode, _, _, _, uid, gid, links = observed
+    if (not stat.S_ISREG(mode) or stat.S_IMODE(mode) != 0o600 or links != 1
+            or uid != os.geteuid() or gid != os.getegid()
+            or not path.is_relative_to(root)
+            or not _ordinary_private_directory(root)
+            or (path.parent != root and not _ordinary_private_directory(path.parent))):
+        return False
+    return _lstat_or_none(path) == observed
+
+
+class _PublicationEffects:
+    """One add invocation's actual attempts/effects; not a persistent journal."""
+    def __init__(self) -> None:
+        self.by_path: dict[Path, list[dict[str, Any]]] = {}
+
+    def attempt(self, path: Path, kind: str, *, candidate: tuple[int, ...] | None = None,
+                body: bytes | None = None) -> dict[str, Any]:
+        record = {"kind": kind, "candidate": candidate, "body": body,
+                  "returned": False, "published": None}
+        self.by_path.setdefault(path, []).append(record)
+        return record
+
+
+def _write_atomic(path: Path, payload: bytes, *, effects: _PublicationEffects | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
+    primary = None
     try:
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(payload)
+        attempt = (None if effects is None else effects.attempt(
+            path, "replace", candidate=_lstat_or_none(temporary), body=payload))
         os.replace(temporary, path)
+        if attempt is not None:
+            # Known effect before any optional observation or cleanup.
+            attempt["returned"] = True
+            attempt["published"] = _lstat_or_none(path)
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            temporary.unlink(missing_ok=True)
+        except BaseException as secondary:
+            if primary is None:
+                raise
+            primary.add_note(f"Temporary cleanup failed for {path}: {type(secondary).__name__}.")
+
+
+def _delete_generated(path: Path, effects: _PublicationEffects | None) -> None:
+    attempt = None if effects is None else effects.attempt(path, "unlink")
+    path.unlink()
+    if attempt is not None:
+        attempt["returned"] = True
+
+
+def _restore_affected(path: Path, before: bytes | None,
+                      records: list[dict[str, Any]]) -> bool:
+    """Restore only an actual known affected path; false means keep unknown.
+
+    A failed replace can have effected the original temp inode. For just that
+    uncertain path check its true object and exact expected body, not bytes
+    alone. A confirmed write is tied to its observed published actual inode,
+    not to a later file of the same content. No original path outside this
+    invocation's effects is opened here. No cross-file/other-actor guarantee.
+    """
+    try:
+        current = _file_stamp(path.lstat())
+    except FileNotFoundError:
+        current = None
+    # Other lstat failure is an actual rollback failure, not absence.
+    for record in reversed(records):
+        if record["kind"] == "unlink":
+            if current is None and record["returned"]:
+                if before is not None:
+                    _write_atomic(path, before)
+                return True
+            if record["returned"]:
+                return False
+            # No proof that this uncertain unlink removed an existing object.
+            continue
+        candidate = record["candidate"]
+        published = record["published"]
+        if current is not None and candidate is not None:
+            candidate_identity = (current[:5] == candidate[:5] and
+                                  current[6:] == candidate[6:])
+            if candidate_identity and published is not None:
+                owned = current == published
+            elif candidate_identity:
+                # The rename itself can change ctime. Match the actual temp
+                # inode, all other captured facts and one stable exact body.
+                # Extra reading is only this affected selected object. Do
+                # not follow a replacement alias: identify the opened object
+                # before reading its body, and require a stable same fd.
+                owned = False
+                nofollow = getattr(os, "O_NOFOLLOW", None)
+                if nofollow is not None:
+                    descriptor = os.open(path, os.O_RDONLY | nofollow)
+                    with os.fdopen(descriptor, "rb") as stream:
+                        if _fd_stamp(stream) == current:
+                            body = stream.read()
+                            owned = (_fd_stamp(stream) == current and
+                                     body == record["body"])
+            else:
+                owned = False
+            if owned:
+                if before is None:
+                    path.unlink()
+                elif before != record["body"]:
+                    _write_atomic(path, before)
+                # A known same-body write has already changed identity; do
+                # not republish the same bytes again or claim old metadata.
+                return True
+        if record["returned"]:
+            # Known write followed by an unavailable or changed object.
+            return False
+    # Even if absence currently agrees with before=None, an unconfirmed
+    # attempted syscall is not established as unexecuted. No restoration
+    # write is needed; retain the original uncertainty note.
+    return False
 
 
 def _prior_generated_files(root: Path) -> set[str]:
@@ -414,6 +578,13 @@ def build_provider_catalog(
         check: bool = False,
 ) -> dict[str, object]:
     """Render or verify all runtime profile files declared by one catalog."""
+    return _build_provider_catalog(catalog_path, output_root, check=check)
+
+
+def _build_provider_catalog(
+        catalog_path: Path | None, output_root: Path | None, *, check: bool=False,
+        effects: _PublicationEffects | None=None,
+) -> dict[str, object]:
     catalog = (default_catalog_path() if catalog_path is None
                else catalog_path.expanduser().resolve())
     root = (default_output_root() if output_root is None
@@ -426,29 +597,40 @@ def build_provider_catalog(
         "schema_version": GENERATED_INDEX_SCHEMA_VERSION,
         "generated_files": generated,
     })
-    mismatches = [
-        relative for relative, payload in outputs.items()
-        if not (root / relative).is_file()
-        or (root / relative).read_bytes() != payload
-    ]
     index_path = root / _GENERATED_INDEX
-    if not index_path.is_file() or index_path.read_bytes() != index_bytes:
-        mismatches.append(_GENERATED_INDEX)
     if check:
+        # Existing check-only read sequence and error behavior unchanged.
+        mismatches = [
+            relative for relative, payload in outputs.items()
+            if not (root / relative).is_file()
+            or (root / relative).read_bytes() != payload
+        ]
+        if not index_path.is_file() or index_path.read_bytes() != index_bytes:
+            mismatches.append(_GENERATED_INDEX)
         if mismatches:
             raise ValueError(
                 "generated provider files are out of date: "
                 + ", ".join(sorted(mismatches)))
     else:
+        # Retain the original before-any-writes body-read order, including
+        # the index. Only reuse a same-body actual descriptor observation.
+        same = {}
+        for relative, payload in (*outputs.items(), (_GENERATED_INDEX, index_bytes)):
+            path = root / relative
+            if path.is_file():
+                actual, observed = _read_with_stamp(path)
+                if actual == payload and observed is not None:
+                    same[relative] = observed
         prior = _prior_generated_files(root)
         for relative in sorted(prior - set(generated)):
             path = root / relative
             if (path.resolve().is_relative_to(root.resolve())
                     and path.suffix == ".json" and path.is_file()):
-                path.unlink()
-        for relative, payload in outputs.items():
-            _write_atomic(root / relative, payload)
-        _write_atomic(index_path, index_bytes)
+                _delete_generated(path, effects)
+        for relative, payload in (*outputs.items(), (_GENERATED_INDEX, index_bytes)):
+            path = root / relative
+            if not _same_observed_leaf(root, path, same.get(relative)):
+                _write_atomic(path, payload, effects=effects)
     profiles = discover_profiles(root / "execution")
     expected_profile_count = sum(
         (len(model.get("reasoning_efforts", {}).get("supported", [])) or 1)
@@ -527,18 +709,20 @@ def add_provider_model(
     before = {path: path.read_bytes() if path.exists() else None for path in paths}
     if before[catalog] != original:
         raise ValueError("catalog changed during setup; run setup again")
+    effects = _PublicationEffects()
     try:
-        _write_atomic(catalog, _json_bytes(document))
-        return build_provider_catalog(catalog, root)
+        _write_atomic(catalog, _json_bytes(document), effects=effects)
+        return _build_provider_catalog(catalog, root, effects=effects)
     except BaseException as exc:
-        for path, payload in before.items():
+        # Do not republish old untouched files. The first actual failure
+        # remains primary, and a later change or unknown effect is not ours
+        # to undo. This is the original ordinary rollback, not a crash log.
+        for path, records in reversed(tuple(effects.by_path.items())):
             try:
-                if payload is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    _write_atomic(path, payload)
-            except OSError:
-                exc.add_note(f"Could not restore {path}; check the catalog and run `rpnh config build`.")
+                if path not in before or not _restore_affected(path, before[path], records):
+                    exc.add_note(f"Restore not established for {path}; preserve the original failure and check the selected configuration.")
+            except BaseException as secondary:
+                exc.add_note(f"Could not restore {path} ({type(secondary).__name__}); check the selected catalog.")
         raise
 
 def main(argv: Sequence[str] | None = None) -> int:

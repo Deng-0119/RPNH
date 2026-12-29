@@ -46,6 +46,9 @@ class ContextReductionSettings:
     checkpoint_prompt: str = CONTEXT_CHECKPOINT_PROMPT
     tool_output_byte_limit: int = 10_000
     retained_history_token_limit: int = 20_000
+    registered_input_history_mode: str | None = None
+    registry_catalog_delivery_mode: str | None = None
+    mcp_semantic_mirror_mode: str | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.checkpoint_prompt, str)
@@ -60,6 +63,20 @@ class ContextReductionSettings:
                 or not isinstance(self.retained_history_token_limit, int)
                 or self.retained_history_token_limit < 1):
             raise ValueError("retained history token limit must be positive")
+        if self.registered_input_history_mode is not None:
+            from cpn.rpnh.runtime_policy import REGISTERED_INPUT_HISTORY_MODE
+            if self.registered_input_history_mode != REGISTERED_INPUT_HISTORY_MODE:
+                raise ValueError("registered input history mode is unsupported")
+        if self.registry_catalog_delivery_mode is not None:
+            from cpn.rpnh.runtime_policy import REGISTRY_CATALOG_DELIVERY_MODE
+            if (type(self.registry_catalog_delivery_mode) is not str or
+                    self.registry_catalog_delivery_mode != REGISTRY_CATALOG_DELIVERY_MODE):
+                raise ValueError("registry catalog delivery mode is unsupported")
+        if self.mcp_semantic_mirror_mode is not None:
+            from cpn.rpnh.runtime_policy import MCP_SEMANTIC_MIRROR_MODE
+            if (type(self.mcp_semantic_mirror_mode) is not str or
+                    self.mcp_semantic_mirror_mode != MCP_SEMANTIC_MIRROR_MODE):
+                raise ValueError("MCP semantic mirror mode is unsupported")
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +207,8 @@ def reduce_tool_output(content: str, *, byte_limit: int) -> str:
 def reduce_tool_messages(
         messages: Sequence[Mapping[str, Any]], *, byte_limit: int,
         exempt_tool_call_ids: AbstractSet[str] = frozenset(),
+        preserve_registry_catalog_deliveries: bool = False,
+        preserve_mcp_semantic_mirrors: bool = False,
 ) -> tuple[dict[str, Any], ...]:
     """Copy messages while reducing non-exempt model-visible tool content."""
     reduced: list[dict[str, Any]] = []
@@ -207,7 +226,14 @@ def reduce_tool_messages(
                 except ValueError:
                     value = None
                 kind = value.get("kind") if isinstance(value, Mapping) else None
-                if kind == "managed_output_page/v1":
+                if (preserve_registry_catalog_deliveries and kind in {
+                        "registry_resource_catalog_delivery/v1", "registry_catalog_delivery_limit/v1"}):
+                    if len(content.encode("utf-8")) > byte_limit:
+                        raise ValueError("selected registry catalog presentation cannot be truncated")
+                elif preserve_mcp_semantic_mirrors and kind == "managed_mcp_semantic_mirror/v1":
+                    from .mcp_semantic_mirror import reduce_retained_projection
+                    message["content"] = reduce_retained_projection(content, byte_limit)
+                elif kind == "managed_output_page/v1":
                     from .managed_output import (
                         bound_managed_output_page, serialized_managed_json,
                     )
@@ -232,7 +258,8 @@ def reduce_tool_messages(
     return tuple(reduced)
 
 
-def bound_tool_result_groups(messages, *, byte_limit=TOOL_BATCH_BYTE_LIMIT):
+def bound_tool_result_groups(messages, *, byte_limit=TOOL_BATCH_BYTE_LIMIT,
+                             preserve_mcp_semantic_mirrors=False):
     """Bound each complete turn, preserving every call/result identity.
 
     Exact pages may become explicit locators when their previews cannot fit.
@@ -268,6 +295,12 @@ def bound_tool_result_groups(messages, *, byte_limit=TOOL_BATCH_BYTE_LIMIT):
                 message["content"] = json.dumps(reference, ensure_ascii=True,
                     sort_keys=True, separators=(",", ":"), allow_nan=False)
                 expandable.append((index, content))
+            elif preserve_mcp_semantic_mirrors and kind == "managed_mcp_semantic_mirror/v1":
+                from .mcp_semantic_mirror import exact_raw_locator, compact_json
+                reference = exact_raw_locator(body)
+                if reference is not None:
+                    message["content"] = compact_json(reference)
+                    expandable.append((index, content))
             elif kind not in {"managed_native_plugin_result/v1", "tool_program_result/v1"}:
                 # Preserve known error/status metadata intact; only plain text
                 # may use the existing marked head/tail representation.
@@ -286,7 +319,8 @@ def bound_tool_result_groups(messages, *, byte_limit=TOOL_BATCH_BYTE_LIMIT):
                 try:
                     candidate = reduce_tool_messages(
                         [dict(minimum[index], content=original)],
-                        byte_limit=max(128, middle))[0]["content"]
+                        byte_limit=max(128, middle),
+                        preserve_mcp_semantic_mirrors=preserve_mcp_semantic_mirrors)[0]["content"]
                 except ValueError:
                     low = middle + 1
                     continue
@@ -306,8 +340,9 @@ def prior_tool_result_reference(
         result_metadata: Mapping[str, Any],
         agent_action_ref: Mapping[str, Any],
         *, model_visible_byte_limit: int | None = None,
+        workspace_reader_available: bool = False,
 ) -> dict[str, Any]:
-    """Replace an already-delivered large tool body with its exact action locator."""
+    """Replace a prior tool body with its exact action locator."""
 
     if (not isinstance(agent_action_ref, Mapping)
             or set(agent_action_ref) != {
@@ -423,18 +458,27 @@ def prior_tool_result_reference(
                 or not isinstance(result_metadata.get("output_truncated"), bool)
                 or result_metadata.get("command_started") is not True):
             raise ValueError("prior workspace result metadata is invalid")
+        notice = (
+            "The exact settled workspace action records captured stdout/stderr. "
+            "Earlier full provider delivery is not recorded here; the captured "
+            "streams are not duplicated in later history.")
+        if (workspace_reader_available
+                and agent_action_ref.get("entity_type") == "agent_action/v2"):
+            notice += (
+                " Use read_action_output with this exact agent_action_ref and the "
+                "required stdout or stderr stream to retrieve bounded captured pages.")
+        else:
+            notice += " No read_action_output binding is established for this locator."
         return {
             **common,
+            "model_visible_history": "reference_only",
+            "provider_content_delivery": "not_recorded",
             "status": result_metadata["status"],
             "exit_code": result_metadata["exit_code"],
             "output_truncated": result_metadata["output_truncated"],
             "stdout_replayed": False,
             "stderr_replayed": False,
-            "history_notice": (
-                "Complete stdout/stderr was delivered on the immediately following "
-                "provider turn. It is not duplicated in later history. Use "
-                "read_action_output with this exact agent_action_ref and the "
-                "required stdout or stderr stream to retrieve bounded pages."),
+            "history_notice": notice,
         }
     if kind == "registered_file_read/v1":
         if (set(result_metadata) != {
@@ -523,6 +567,7 @@ def build_replacement_history(
         fact_capsule: Mapping[str, Any],
         pending_tool_call_ids: AbstractSet[str] = frozenset(),
         tool_output_byte_limit: int = 10_000,
+        preserve_mcp_semantic_mirrors: bool = False,
 ) -> tuple[dict[str, Any], ...]:
     """Build replacement history; each tool group gets max(40000, output limit).
 
@@ -568,7 +613,8 @@ def build_replacement_history(
                for m in groups[i])), None)
     if pending_index is not None:
         groups[pending_index] = bound_tool_result_groups(
-            groups[pending_index], byte_limit=tool_batch_byte_limit - archive_bytes)
+            groups[pending_index], byte_limit=tool_batch_byte_limit - archive_bytes,
+            preserve_mcp_semantic_mirrors=preserve_mcp_semantic_mirrors)
     messages = tuple(message for group in groups for message in group)
     recent_budget = retained_history_token_limit - math.ceil(archive_bytes / 4)
     recent = (retained_recent_history(messages, token_limit=recent_budget)
@@ -578,7 +624,8 @@ def build_replacement_history(
     consumed = 0
     for index, group in enumerate(groups):
         if consumed >= recent_start or index == pending_index:
-            retained.extend(bound_tool_result_groups(group, byte_limit=tool_batch_byte_limit))
+            retained.extend(bound_tool_result_groups(group, byte_limit=tool_batch_byte_limit,
+                preserve_mcp_semantic_mirrors=preserve_mcp_semantic_mirrors))
         else:
             for message in group:
                 if message.get("role") != "tool":
@@ -591,6 +638,11 @@ def build_replacement_history(
                         and value.get("kind") == "managed_native_plugin_result/v1"
                         and value.get("reader") is None):
                     raise ValueError("cannot retire a managed result without a callable reader")
+                if (preserve_mcp_semantic_mirrors and isinstance(value, Mapping)
+                        and value.get("kind") == "managed_mcp_semantic_mirror/v1"):
+                    from .mcp_semantic_mirror import can_retire_projection
+                    if not can_retire_projection(value):
+                        raise ValueError("cannot retire a managed MCP semantic result without a callable reader")
         consumed += len(group)
     return copy_replacement_history((
         deepcopy(dict(fact_capsule)),

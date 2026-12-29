@@ -1,5 +1,6 @@
 /** Built-in UI messages only. Never translate run data, IDs or user metadata. */
 export const EN = Object.freeze({
+  "选定任务能力事实": "Selected task capability facts",
   '当前没有可用的实时观察': 'No live observation is available',
   '实时读取没有返回正式看板；未切换位置': 'The live request did not return a canonical dashboard; the view was not switched',
   '实时读取返回了历史观察；没有切换位置': 'The live request returned a historical observation; the view was not switched',

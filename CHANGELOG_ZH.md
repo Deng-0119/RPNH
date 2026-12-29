@@ -10,6 +10,12 @@ metadata:
   status: maintained
 ---
 
+## v0.4.0 — 常规 Harness 源码（2026-12-29）
+
+- 新增常规任务/会话操作、选定执行报告、可选提示/文件/工作流复用、检查点续办、已结算读取上下文、混合工具副作用排序及选定转接/诊断改进。可选能力仍遵守已有选择与权限边界。
+- [PYMIG-314 真实示例](examples/pymig_314/README_ZH.md)保留冻结同版0.4.0的原任务、来源清单及真实首件：一个实际本地 Worker 经订阅桥完成4次记录的 CLI 往返、真实 Registry 结算和独立有权 Reader 读取。独立业务评分11/12，漏一项历史CPython预警，不声称全面提效或所有功能已验证。
+- 源码同步与分发发布分开，以[发行列表](https://github.com/Deng-0119/RPNH/releases)及 [npm 版本](https://www.npmjs.com/package/rpnh-bootstrap?activeTab=versions)确认实际可取。若需复现标准分发源码，应使用确版发行 sdist；仓库保留历史案例及文档，不一定都在标准 sdist 内。企业平台候选及后续私有开发版不属本版。
+
 ## v0.2.0
 
 - **Basic：自配独立 Agent 与 Skill。** 用 `/agent-profile FILE -- PROMPT` 选择单 Worker 角色，可显式选用一个带 `SKILL.md` 的本地目录。角色只能缩小 HOST 已批准的工具范围，配置或 Skill 不授予权限，也不切换模型提供方。用 `/task ID audit` 查所选任务的终态与结果引用，不打开正文，也不代表业务验收。

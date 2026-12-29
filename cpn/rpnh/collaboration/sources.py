@@ -35,7 +35,12 @@ def get_local_source_identity(core) -> LocalSourceIdentity | None:
         # The EventStore connection is normally autocommit. Keep binding,
         # stream head, and owner evidence at one read cut while a writer runs.
         db.execute("BEGIN")
-        row = read_source_binding(db, core.catalog, core.task_id)
+        return _local_source_identity_at(core, db)
+
+
+def _local_source_identity_at(core, db) -> LocalSourceIdentity | None:
+    """Read the same source identity inside a caller-owned read snapshot."""
+    row = read_source_binding(db, core.catalog, core.task_id)
     if row is None:
         return None
     payload = json.loads(row["binding_metadata_json"])

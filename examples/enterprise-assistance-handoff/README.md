@@ -1,0 +1,9 @@
+# Two-store support handoff: revise only the affected store
+
+This non-production case used a real model. The existing service desk handled assignment, receipt, and adoption of individual versions. RPNH linked the actual deliverable to Agent execution. Independent anonymous software roles handled the request and review. No merchants, orders, or customers were accessed.
+
+The support role received, read, and adopted both store-specific answers in the first round. A later update affected only one store. The second handoff delivered only that revision, which the support role adopted and read back. The other store kept its exact accepted first-round answer without a rewrite or resubmission.
+
+RPNH recorded one authorized move from generation 0 to generation 1 of the same task and run. It linked the committed checkpoint, new model response, registered terminal result, and actual handoff. The recorded second-round payload did not include the prior question text, draft, or review; this does not establish everything the bridge or model accessed. The initial monitor ended when the old generation exited. After confirming that the new one was waiting at its checkpoint and had not sent a model request, the operator resumed from that checkpoint. A later status query disconnected, and the terminal result was recovered from the original record. There was one reopening approval, one generation change, and no redispatch.
+
+A case-specific local integration exposed the limited execution summary to the assigned support role; the default npm package does not provide this integration. Basic 0.3.0 is the recorded runtime version. The complete npm artifact chain for this run was not independently verified. This case does not demonstrate production IAM, cross-host controls, customer adoption, a clean public npm install, or efficiency gains.

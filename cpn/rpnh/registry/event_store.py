@@ -1075,9 +1075,14 @@ def prepared_object_envelope(item: PreparedObject) -> dict[str, Any]:
 
 class EventStore:
     def __init__(self, path: Path | str, catalog: SchemaCatalog, *,
-                 read_only: bool = False) -> None:
+                 read_only: bool = False,
+                 _fresh_catalog_command_storage: str = "plain") -> None:
+        from ._event_store.catalog_command_storage import PLAIN, require_fresh_catalog_storage_profile
+        self._fresh_catalog_command_storage = require_fresh_catalog_storage_profile(_fresh_catalog_command_storage)
         self.path = Path(path)
         self.read_only = bool(read_only)
+        if self._fresh_catalog_command_storage != PLAIN and (self.read_only or self.path.exists()):
+            raise ValueError("catalog command storage requires a new writable Registry")
         if not self.read_only:
             from .parent_bound import preflight_bound_writer
             preflight_bound_writer(self.path)

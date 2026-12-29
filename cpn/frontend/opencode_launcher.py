@@ -87,17 +87,20 @@ def run_opencode_frontend(
         root: Path, execution: Path, *, resume: bool = False,
         opencode_binary: str | None = None,
         compatibility_profile: str | None = None,
+        stable_frontend_messages: bool = False,
 ) -> int:
     from cpn.rpnh.update_install import lifecycle_lease
     with lifecycle_lease():
         return _run_opencode_frontend(root, execution, resume=resume,
-            opencode_binary=opencode_binary, compatibility_profile=compatibility_profile)
+            opencode_binary=opencode_binary, compatibility_profile=compatibility_profile,
+            stable_frontend_messages=stable_frontend_messages)
 
 
 def _run_opencode_frontend(
         root: Path, execution: Path, *, resume: bool = False,
         opencode_binary: str | None = None,
         compatibility_profile: str | None = None,
+        stable_frontend_messages: bool = False,
 ) -> int:
     from cpn.rpnh.platform_support import require_platform_support
     require_platform_support()
@@ -110,11 +113,14 @@ def _run_opencode_frontend(
             compatibility_profile=compatibility_profile, environment=env, cwd=display)
         profile = get_opencode_profile(certification_version=(
             None if launch.profile == OPENCODE_VERSION else launch.profile))
+        if stable_frontend_messages and profile.version.startswith("2."):
+            raise ValueError("selected ordinary messages require legacy OpenCode, not v2")
         binary = str(launch.entry_path)
         probe_frontend_version(launch, env, display)  # Before any owner.
         holder: list[OpenCodeProtocol] = []
         gateway = FrontendGateway(lambda: RegistryFrontendApplication(
-            root, execution, resume=resume, frontend="opencode"),
+            root, execution, resume=resume, frontend="opencode",
+            stable_frontend_messages=stable_frontend_messages),
                                   on_change=lambda: holder[0].notify() if holder else None)
         server = None
         try:
@@ -122,7 +128,8 @@ def _run_opencode_frontend(
                 from .opencode_v2_protocol import OpenCodeV2Protocol
                 protocol = OpenCodeV2Protocol(gateway, str(display), profile=profile)
             else:
-                protocol = OpenCodeProtocol(gateway, str(display), profile=profile)
+                protocol = OpenCodeProtocol(gateway, str(display), profile=profile,
+                                            stable_frontend_messages=stable_frontend_messages)
             holder.append(protocol)
             session_id = None
             if profile.version == "2.2.6":

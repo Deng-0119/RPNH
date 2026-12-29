@@ -5,6 +5,8 @@ the owning EventStore's continuous writer transaction and opens no connection.
 """
 from __future__ import annotations
 
+from .catalog_command_storage import load_command_row
+
 import json
 import uuid
 
@@ -94,7 +96,7 @@ def validate_preserved_plan_commit(event_store, db, *, task_id, branch_id,
     )
     if existing is not None:
         if (existing['status'] != 'committed' or existing['transaction_id'] != str(transaction_id)
-                or freeze_candidate_document(json.loads(existing['command_json'])) != freeze_candidate_document(command_material)):
+                or freeze_candidate_document(load_command_row(existing)) != freeze_candidate_document(command_material)):
             raise RegistryConflict('preserved plan replay differs from its complete exact command')
         saved = _read_preserved_candidate_plan_at(context, ref)
         if saved._plan_json.encode('utf-8') != payload:

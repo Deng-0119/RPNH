@@ -178,6 +178,15 @@ class PrivateAttemptAudit:
             self, *, model_condition: str,
     ) -> str | None:
         """Return the last durable selected route without creating an audit."""
+        return self._latest_selected_external_route_id(model_condition, peer=None)
+
+    def _selected_peer_resume_route_id(self, model_condition, peer):
+        from ._route_peer_resume import _VerifiedResumePeers
+        if type(peer) is not _VerifiedResumePeers or peer.own[-1] != model_condition:
+            raise TypeError("exact verified same-model resume peer group required")
+        return self._latest_selected_external_route_id(model_condition, peer=peer)
+
+    def _latest_selected_external_route_id(self, model_condition, *, peer):
         if (not isinstance(model_condition, str) or not model_condition
                 or model_condition != model_condition.strip()):
             raise TypeError("adapter audit model condition is invalid")
@@ -186,36 +195,56 @@ class PrivateAttemptAudit:
         descriptor = self._open_locked()
         try:
             payload = self._read_locked(descriptor)
-            for line in reversed(payload.splitlines()):
-                try:
-                    value = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                    raise RuntimeError(
-                        "adapter-private attempt audit is unreadable") from exc
-                if (not isinstance(value, Mapping)
-                        or value.get("model_condition") != model_condition):
-                    continue
-                if (value.get("lifecycle")
-                        == "external_provider_invocation_finished"
-                        and value.get("outcome") == "response_returned"):
-                    detail = value.get("detail")
-                    route = (
-                        detail.get("route")
-                        if isinstance(detail, Mapping) else None)
-                    route_id = (
-                        route.get("route_id")
-                        if isinstance(route, Mapping) else None)
-                else:
-                    continue
-                if (not isinstance(route_id, str) or not route_id
-                        or route_id != route_id.strip()):
-                    raise RuntimeError(
-                        "selected external route audit is unreadable")
-                return route_id
-            return None
+            return self._selected_route_from_committed(payload, model_condition, peer)
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
+
+    @staticmethod
+    def _selected_route_from_committed(payload, model_condition, peer):
+        if peer is not None:
+            from ._route_peer_resume import _audit_identity
+        fallback_route_id = None
+        matched_own = False
+        for line in reversed(payload.splitlines()):
+            try:
+                value = json.loads(line)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if peer is not None and fallback_route_id is not None:
+                    return fallback_route_id  # stock selection already ended
+                raise RuntimeError(
+                    "adapter-private attempt audit is unreadable") from exc
+            if (not isinstance(value, Mapping)
+                    or value.get("model_condition") != model_condition):
+                continue
+            if (value.get("lifecycle")
+                    == "external_provider_invocation_finished"
+                    and value.get("outcome") == "response_returned"):
+                detail = value.get("detail")
+                route = (
+                    detail.get("route")
+                    if isinstance(detail, Mapping) else None)
+                route_id = (
+                    route.get("route_id")
+                    if isinstance(route, Mapping) else None)
+            else:
+                continue
+            if (not isinstance(route_id, str) or not route_id
+                    or route_id != route_id.strip()):
+                if fallback_route_id is not None:
+                    return fallback_route_id  # stock had already stopped at the newer success
+                raise RuntimeError(
+                    "selected external route audit is unreadable")
+            if peer is None:
+                return route_id
+            if fallback_route_id is None:
+                fallback_route_id = route_id
+            identity = _audit_identity(route)
+            if identity not in peer.members:
+                # Not uniquely attributable to this current exact group.
+                return fallback_route_id
+            matched_own = matched_own or identity == peer.own
+        return peer.own[0] if matched_own else None
 
     def reserve_submission(
             self, attempt: LLMCallAttempt, *, route: Mapping[str, object],

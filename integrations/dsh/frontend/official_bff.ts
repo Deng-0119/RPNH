@@ -12,6 +12,8 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { DEFAULT_MAX_MESSAGES, paginate, pageRecords, validateHistoryWindow } from '../packages/api/session-controller/src/history.ts'
 import { FRONTEND_DIR, DESCRIPTOR_PACKAGES, COMPATIBILITY } from './setup.ts'
 import { projectionFrames } from './projection_frames.ts'
+import { parseSelectedMessage, runSelectedMessage } from './stable_message_transport.ts'
+import { parseChosenTextAgent, runChosenTextAgent, parseSelectedTextReceiptId, observeChosenTextReceipt } from './selected_text_transport.ts'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
@@ -26,7 +28,7 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   }
 }
 
-export const RPNH_COMMANDS = ['rpnh-help', 'rpnh-tasks', 'rpnh-task', 'rpnh-net', 'rpnh-resume', 'rpnh-rollback', 'rpnh-agent', 'rpnh-workflow', 'rpnh-send']
+export const RPNH_COMMANDS = ['rpnh-help', 'rpnh-tasks', 'rpnh-task', 'rpnh-net', 'rpnh-resume', 'rpnh-rollback', 'rpnh-agent', 'rpnh-workflow', 'rpnh-send', 'rpnh-main-message']
 const unavailable = () => { throw new RemoteError('rpnh/unavailable', 'This capability is unavailable in the bound RPNH frontend.', null) }
 
 /** Small per-subscriber queue. These are live UI frames, never durable authority. */
@@ -288,19 +290,118 @@ export class OfficialView {
       },
       settings: { describe: () => ({ writable: false, hasDocument: false, namespaces: [] }) },
       commands: {
-        list(agent) { view.bound(agent); return RPNH_COMMANDS.map(name => ({ name, description: `RPNH ${name.slice(5)}`,
-          ...['rpnh-help', 'rpnh-tasks', 'rpnh-resume', 'rpnh-rollback'].includes(name) ? {} : { input: { hint: 'Arguments' } } })) },
+        list(agent) {
+          view.bound(agent)
+          const running = view.row.turns.filter(turn => turn.state === 'running')
+          return RPNH_COMMANDS.map(name => name === 'rpnh-main-message'
+            ? { name, description: 'Send explicit guidance to the currently running RPNH main turn',
+                input: { hint: running.length === 1 ? `${running[0]!.ordinal} UNIQUE_ID TEXT` : 'TURN_ORDINAL UNIQUE_ID TEXT (requires a running turn)' } }
+            : { name, description: name === 'rpnh-task' && view.initial.stableMessageTextTransport === true
+                ? 'RPNH task; selected message uses explicit identity and exact prepared reference' : `RPNH ${name.slice(5)}`,
+                ...['rpnh-help', 'rpnh-tasks', 'rpnh-resume', 'rpnh-rollback'].includes(name) ? {}
+                  : { input: { hint: name === 'rpnh-task' && view.initial.stableMessageTextTransport === true
+                    ? 'TASK message-prepare ID | TASK message ID REFERENCE_JSON :: [TARGET :: ]TEXT | TASK message-receipt QUERY_ID REFERENCE_JSON :: [TARGET :: ]TEXT'
+                    : 'Arguments' } } })
+        },
         async execute(agent, line, attachments, signal) {
           view.bound(agent)
           if (attachments.length || signal.aborted) unavailable()
           const parsed = line.match(/^\s*\/?(rpnh-[\w-]+)(?:\s+([\s\S]*))?$/)
+          if (parsed?.[1] === 'rpnh-agent-text-receipt') {
+            if (view.initial.selectedTextAgent !== true || view.initial.stableMessageTextTransport === true) unavailable()
+            let identity: string
+            try { identity = parseSelectedTextReceiptId(parsed[2] ?? '') }
+            catch { throw new RemoteError('rpnh/command', 'Invalid explicit selected text request identity.', null) }
+            // Direct observation through the existing authenticated command
+            // gateway, not the generic command mutation/selection/refresh or
+            // presentation journal. The Python owner rechecks current binding.
+            const result = await observeChosenTextReceipt(identity, randomUUID(),
+              params => view.rpc.request('selected_text_request_receipt', params))
+            if (signal.aborted) unavailable()
+            return result
+          }
+          if (parsed?.[1] === 'rpnh-agent-text-files') {
+            if (view.initial.selectedTextAgent !== true) unavailable()
+            let chosen
+            try { chosen = parseChosenTextAgent(parsed[2] ?? '') }
+            catch { throw new RemoteError('rpnh/command', 'Invalid explicit selected text Agent request.', null) }
+            const commandId = randomUUID()
+            return await view.mutate(() => runChosenTextAgent(chosen, commandId, view.selection(), {
+              request: params => view.rpc.request('selected_text_agent', params),
+              refresh: () => view.refresh(),
+              present: (type,data) => view.present(type,data),
+              publish: () => view.publish(),
+              errorCode: error => error instanceof RpcError ? error.code : undefined,
+            }))
+          }
           if (!parsed || !RPNH_COMMANDS.includes(parsed[1])) throw new RemoteError('rpnh/command', 'Unsupported RPNH command.', null)
           const commandId = randomUUID()
           return await view.mutate(async () => {
-            view.present('command/run', { commandId, name: parsed[1], args: parsed[2] ?? '', source: { kind: 'user' } })
+            if (parsed[1] === 'rpnh-main-message') {
+              const args = parsed[2] ?? ''
+              // The explicit user id stays in args, distinct from this UI
+              // commandId. Store only its ordinal/id in the presentation
+              // journal; do not copy the guidance body into UI history.
+              const header = args.match(/^([1-9][0-9]*)[ \t]+([A-Za-z0-9._:-]{1,160})[ \t]/)
+              view.present('command/run', { commandId, name: parsed[1], args: header ? `${header[1]} ${header[2]}` : '', source: { kind: 'user' } })
+              const finish = (kind: 'success' | 'error', details: Record<string, unknown>) => {
+                const result = { kind, text: JSON.stringify(details, null, 2) }
+                try {
+                  view.present('command/done', { commandId, ...result }); view.publish()
+                } catch {
+                  // A later presentation failure cannot erase the receipt
+                  // already returned by the native RPC.
+                  return { commandId, result: { kind, text: JSON.stringify({ ...details, presentation: 'unknown' }, null, 2) } }
+                }
+                return { commandId, result }
+              }
+              let value: { status: string } & Record<string, unknown>
+              try {
+                value = await view.rpc.request('command', { name: parsed[1], arguments: args, requestId: commandId })
+              } catch (error) {
+                // A transport/application failure can follow the native
+                // write. Only these actual pre-dispatch rejects are known.
+                const known = error instanceof RpcError && [
+                  'main_message_not_dsh', 'main_message_selection_override', 'invalid_main_message',
+                  'main_message_not_current', 'main_message_owner_unavailable', 'main_message_stop_pending',
+                  'invalid_request_id', 'invalid_params'
+                ].includes(error.code)
+                return finish('error', {
+                  observation: known ? 'rejected_before_dispatch' : 'native_submission_unknown',
+                  code: error instanceof RpcError ? error.code : 'transport_or_application_error'
+                })
+              }
+              // Preserve a known native result even if observing the newer
+              // session view fails. A returned receipt is not delivery.
+              let refresh = 'observed'
+              try { await view.refresh() } catch { refresh = 'unknown' }
+              return finish(value.status === 'QUEUED' ? 'success' : 'error',
+                { native_reply: value, refresh })
+            }
+            const selectedTask = parsed[1] === 'rpnh-task' && view.initial.stableMessageTextTransport === true
+            if (selectedTask) {
+              const selected = parseSelectedMessage(parsed[2] ?? '')
+              if (selected.kind === 'invalid') throw new RemoteError('rpnh/command',
+                'Use an explicit message identity and retain the exact prepared reference. See /rpnh-help.', null)
+              if (selected.kind === 'selected') return await runSelectedMessage(
+                selected, commandId, view.selection(), {
+                  request: params => view.rpc.request('command', params),
+                  refresh: () => view.refresh(),
+                  present: (type, data) => view.present(type, data),
+                  publish: () => view.publish(),
+                  errorCode: error => error instanceof RpcError ? error.code : undefined,
+                })
+            }
+            // In a selected task profile, even unusual/quoted command
+            // headers may be recognized by the original Python parser.
+            // Do not journal their raw input; Python rejects any selected
+            // message routed through this generic (false) UI branch.
+            view.present('command/run', { commandId, name: parsed[1],
+              args: selectedTask ? 'Task command (selected profile)' : parsed[2] ?? '', source: { kind: 'user' } })
             let result
             try {
-              const value = await view.rpc.request('command', { name: parsed[1], arguments: parsed[2] ?? '', requestId: commandId, ...view.selection() })
+              const value = await view.rpc.request('command', { name: parsed[1], arguments: parsed[2] ?? '', requestId: commandId,
+                ...view.selection(), ...(selectedTask ? { selectedMessageTextTransport: false } : {}) })
               await view.refresh()
               result = { kind: 'success', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }
             } catch (error) { result = { kind: 'error', text: String(error) } }

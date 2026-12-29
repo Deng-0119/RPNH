@@ -9,7 +9,7 @@ members are supported.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -194,12 +194,29 @@ def prepare_directory_member_inputs(directory, entry_ports, *, max_bytes):
     if type(max_bytes) is not int or max_bytes < 0:
         raise SkillMaterialError("Skill directory byte limit must be a nonnegative integer")
     root = Path(directory)
+    with _selected_directory_reader(root, max_bytes, kind="Skill") as read_member:
+        members = {"SKILL.md": read_member("SKILL.md")}
+        document = parse_skill_document(members["SKILL.md"], root_name=root.name)
+        for path in paths:
+            if path != "SKILL.md":
+                members[path] = read_member(path)
+        return document, prepare_member_inputs(document, members, entry_ports)
+
+
+@contextmanager
+def _selected_directory_reader(directory, max_bytes, *, kind):
+    """Private mechanical reader shared by existing Skill and explicit text.
+
+    Callers validate the exact selection and own its semantics; this helper
+    opens only requested regular members without following path symlinks.
+    """
+    root = Path(directory)
     if (not root.is_absolute() or root.anchor != os.sep or len(root.parts) < 2
             or ".." in root.parts):
-        raise SkillMaterialError("Skill directory must be an explicit absolute path")
+        raise SkillMaterialError(f"{kind} directory must be an explicit absolute path")
     if (os.open not in os.supports_dir_fd
             or any(not hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))):
-        raise SkillMaterialError("Skill directory import requires descriptor-relative no-follow access")
+        raise SkillMaterialError(f"{kind} directory import requires descriptor-relative no-follow access")
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     remaining = max_bytes
@@ -225,9 +242,9 @@ def prepare_directory_member_inputs(directory, entry_ports, *, max_bytes):
                     descriptor = opened(opened_members, parts[-1], file_flags, directory_fd=parent)
                     info = os.fstat(descriptor)
                     if not stat.S_ISREG(info.st_mode):
-                        raise SkillMaterialError("selected Skill member must be a regular file")
+                        raise SkillMaterialError(f"selected {kind} member must be a regular file")
                     if info.st_size > remaining:
-                        raise SkillMaterialError("selected Skill source exceeds the total byte limit")
+                        raise SkillMaterialError(f"selected {kind} source exceeds the total byte limit")
                     payload = bytearray()
                     while True:
                         chunk = os.read(descriptor, min(65536, remaining - len(payload) + 1))
@@ -235,18 +252,13 @@ def prepare_directory_member_inputs(directory, entry_ports, *, max_bytes):
                             break
                         payload.extend(chunk)
                         if len(payload) > remaining:
-                            raise SkillMaterialError("selected Skill source exceeds the total byte limit")
+                            raise SkillMaterialError(f"selected {kind} source exceeds the total byte limit")
                     remaining -= len(payload)
                     return bytes(payload)
 
-            members = {"SKILL.md": read_member("SKILL.md")}
-            document = parse_skill_document(members["SKILL.md"], root_name=root.name)
-            for path in paths:
-                if path != "SKILL.md":
-                    members[path] = read_member(path)
-            return document, prepare_member_inputs(document, members, entry_ports)
+            yield read_member
     except OSError as exc:
-        raise SkillMaterialError("selected Skill directory or member could not be opened without following links") from exc
+        raise SkillMaterialError(f"selected {kind} directory or member could not be opened without following links") from exc
 
 
 def skill_index_schema():

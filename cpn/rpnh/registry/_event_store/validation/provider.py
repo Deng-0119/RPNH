@@ -571,7 +571,8 @@ def require_canonical_provider_lineage(
 def require_canonical_attempt_response(
         context,
         attempt_ref: Mapping[str, Any],
-        response_ref: Mapping[str, Any]) -> Mapping[str, Any]:
+        response_ref: Mapping[str, Any], *,
+        committed_observed_only: bool = False) -> Mapping[str, Any]:
     db = context.db
     event_store = context.event_store
     objects = context.objects
@@ -637,6 +638,19 @@ def require_canonical_attempt_response(
         completion_records = [
             event_store._verified_persisted_event_record(db, row)
             for row in completion_rows]
+        if committed_observed_only:
+            # Same physical persisted-event comparison material as EventStore's
+            # existing read-side canonical response proof. No new payload
+            # digest, provider call, or response publication is created.
+            if (len(completion_records) != 1
+                    or completion_records[0]["event_type"]
+                    != "provider_attempt_submission_observed/v1"):
+                raise RegistryConflict(
+                    "observed owner reentry requires one committed raw and no completion")
+            completion_records = [
+                dict(record, payload_digest=facade.canonical_text(
+                    json.loads(record["payload_json"])))
+                for record in completion_records]
     except RegistryCorruptError as exc:
         raise RegistryCorruptError(
             "persisted attempt response authority is corrupt") from exc
@@ -697,6 +711,9 @@ def require_canonical_attempt_response(
             "persisted attempt response authority is corrupt") from exc
     if not proposal_records:
         return canonical
+    if committed_observed_only:
+        raise RegistryConflict(
+            "observed owner reentry cannot publish response provenance")
     try:
         return canonical_attempt_response_record(
             attempt_ref, response_ref,
@@ -1589,6 +1606,62 @@ def validate_attempt_response_boundary(context):
 
     validate_attempt_response_commit_boundary()
 
+def _validate_observed_normal_owner_interruption(
+        context, common, llm_invocation, provider, call,
+        persisted_neutral_terminals):
+    """Validate only the newly legal, already committed observed predecessor."""
+    db = context.db
+    RegistryConflict = facade.RegistryConflict
+    provider_ref = common["provider_attempt_ref"]
+    prior = db.execute(
+        "SELECT e.*,t.status AS source_transaction_status FROM events e "
+        "JOIN transactions t ON t.transaction_id=e.transaction_id "
+        "WHERE e.aggregate_id=? AND e.event_type LIKE 'provider_attempt_%' "
+        "ORDER BY e.ordinal DESC LIMIT 1",
+        (str(provider_ref["logical_id"]),)).fetchone()
+    if (prior is None or prior["event_type"]
+            != "provider_attempt_submission_observed/v1"):
+        return  # Old permitted/other lifecycle is still checked as before.
+    observed = json.loads(prior["payload_json"])
+    response = observed.get("response_resource_ref")
+    if (prior["source_transaction_status"] != "committed"
+            or common.get("submission_state") != "response_complete"
+            or common["llm_call_ref"].get("entity_type") != "llm_call_spec/v2"
+            or llm_invocation.get("invocation_kind") != "normal_turn"
+            or llm_invocation.get("agent_loop_ref") != call.get("agent_loop_ref")
+            or llm_invocation.get("turn_sequence") != call.get("turn_sequence")
+            or llm_invocation.get("request_resource_ref") != call.get("request_resource_ref")
+            or provider.get("request_resource_ref") != call.get("request_resource_ref")
+            or persisted_neutral_terminals
+            or context.transaction_writer_epoch <= int(prior["writer_fencing_epoch"])
+            or provider.get("writer_fencing_epoch") != int(prior["writer_fencing_epoch"])
+            or observed.get("provider_attempt_ref") != provider_ref
+            or observed.get("llm_call_ref") != common["llm_call_ref"]
+            or observed.get("invocation_ref") != common["invocation_ref"]
+            or str(prior["producer_invocation_id"]) != common["invocation_ref"]["logical_id"]
+            or not isinstance(response, Mapping)):
+        raise RegistryConflict(
+            "observed owner reentry differs from its committed normal-turn raw")
+    response_ref = {
+        "entity_type": "resource_version/v1",
+        "logical_id": str(response.get("resource_id", "")),
+        "version_id": str(response.get("resource_version_id", "")),
+    }
+    raw = db.execute(
+        "SELECT metadata_json FROM objects WHERE object_type='resource_version/v1' "
+        "AND logical_id=? AND version_id=?",
+        (response_ref["logical_id"], response_ref["version_id"])).fetchone()
+    metadata = json.loads(raw["metadata_json"]) if raw is not None else None
+    if (not isinstance(metadata, Mapping)
+            or metadata.get("origin_kind") != "provider_raw_response"
+            or metadata.get("size") != observed.get("response_size")
+            or metadata.get("producer_ref") != common["invocation_ref"]):
+        raise RegistryConflict(
+            "observed owner reentry lacks its original registered raw resource")
+    require_canonical_attempt_response(
+        context, provider_ref, response_ref, committed_observed_only=True)
+
+
 def validate_provider_pre_resource_event(context, pending):
     db = context.db
     events = context.events
@@ -1735,6 +1808,11 @@ def validate_provider_pre_resource_event(context, pending):
                     and not prior_failed_closure)):
             raise RegistryConflict(
                 "LLM owner interruption differs from its exact current authority")
+        if (pending is provider_event
+                and common.get("submission_state") == "response_complete"):
+            _validate_observed_normal_owner_interruption(
+                context, common, llm_invocation, provider, call,
+                persisted_neutral_terminals)
 
     if event_type == "llm_call_submission_unknown/v1":
         call_ref = payload.get("llm_call_ref", {})

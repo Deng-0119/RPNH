@@ -15,6 +15,10 @@ Object.assign(STRINGS.en,{navigation:'Change source / type',versionsDetails:'Ver
 Object.assign(STRINGS['zh-CN'],{navigation:'切换来源 / 类型',versionsDetails:'版本与技术详情',resources:'资料资源',results:'最终成果指针',workspace:'工作区修订',advanced:'其它类型',sourceDetails:'来源身份与访问',loadedScope:'仅展示当前已加载页。合并显示的版本不代表完整历史，也不自动选定“当前版本”。',versions:'本页中的版本',technical:'技术详情',version:'精确版本',pageLabel:'页',noResources:'未披露资料资源类型，可展开下方其它类型。',resourcesHint:'先浏览原始资料，不与执行内部记录混排。成果指针与工作区修订仍作为独立事实展示。'});
 Object.assign(STRINGS.en,{links:'Declared related records',linkScope:'Exact references of this selected record only; not a complete relationship graph.',linkMore:'Some declared references are not shown. Inspect the original record for the full list.',task_ref:'Owning task',net_ref:'Producing net',producer_ref:'Producer',round_ref:'Task round',terminal_result_ref:'Terminal result',terminal_occurrence_ref:'Terminal firing',run_ref:'Run identity',latest_checkpoint_ref:'Referenced checkpoint',terminal_evidence_ref:'Terminal evidence',deliverable:'Deliverable',linkUnavailable:'Not available at this observation'});
 Object.assign(STRINGS['zh-CN'],{links:'已声明的相关记录',linkScope:'仅为所选记录中的精确引用，不是完整关系图。',linkMore:'部分已声明引用未在此展示，可展开原记录查看完整列表。',task_ref:'所属任务',net_ref:'所属网',producer_ref:'生产者',round_ref:'任务轮次',terminal_result_ref:'终态结果',terminal_occurrence_ref:'终态 firing',run_ref:'运行身份',latest_checkpoint_ref:'所引用的 checkpoint',terminal_evidence_ref:'终态证据',deliverable:'成果',linkUnavailable:'当前观察位置不可用'});
+Object.assign(STRINGS.en,{saveArtifact:'Download original file (exact version)',saveRequested:'Original bytes received; browser save requested. Check your downloads:',saveDeliveryUnknown:'Browser save could not be requested; file receipt is unconfirmed.'});
+Object.assign(STRINGS['zh-CN'],{saveArtifact:'下载原文件（确版）',saveRequested:'原始字节已送达，已请求浏览器保存；请检查下载文件：',saveDeliveryUnknown:'无法请求浏览器保存；本机落盘未确认。'});
+Object.assign(STRINGS.en,{readablePreview:'Show literal text',rawPreview:'Show original JSON',readableSave:'Save literal text (exact version)',readableFilename:'Text filename (suggestion)',readableHelp:'This is a literal UTF-8 copy of the exact registered Agent text, not a new result or file-format conversion. The original JSON download remains available.',readableMode:'Literal text · UTF-8',rawMode:'Original registered text',readableSaveRequested:'Original bytes received; literal UTF-8 copy prepared; browser save requested. Check your downloads:',originalBytes:'original bytes',literalBytes:'literal UTF-8 bytes',invalidTextFilename:'Choose a plain safe filename (not a path). No file was requested.',textRepresentationUnavailable:'The selected original cannot be represented as exact Agent text. No text file was requested; the original route is unchanged.'});
+Object.assign(STRINGS['zh-CN'],{readablePreview:'显示文字内容',rawPreview:'显示原 JSON',readableSave:'另存文字文件（确版）',readableFilename:'文字文件名（建议）',readableHelp:'这是确版登记 Agent 文字的原样 UTF-8 副本，不是新成果或文件格式转换；仍可下载原 JSON。',readableMode:'原样文字 · UTF-8',rawMode:'登记原文',readableSaveRequested:'原始字节已送达，原样 UTF-8 副本已准备，并请求浏览器保存；请检查下载文件：',originalBytes:'原始字节',literalBytes:'原样 UTF-8 字节',invalidTextFilename:'请选择普通安全文件名，而不是路径。未请求保存文件。',textRepresentationUnavailable:'所选原件无法表示为确切 Agent 文字。未请求保存文字文件；原件途径不变。'});
 const PRIMARY_TYPES = new Map([['resource_version/v1','resources'],['final_result_index/v1','results'],['workspace_revision/v1','workspace']]);
 export function navigationGroups(types=[]){
   return {primary:types.filter(type=>PRIMARY_TYPES.has(type)).map(type=>({type,label:PRIMARY_TYPES.get(type)})),advanced:types.filter(type=>!PRIMARY_TYPES.has(type))};
@@ -60,15 +64,83 @@ function applyCurrentMaterialPolicy(value){
     if(value.availability!=='available'||value.material_access==='explicit_delivery_required'){
       if(value.action==='material')throw new Error(value.availability==='disabled'?'material_disabled':value.availability==='unknown'?'material_availability_unknown':'governed_delivery_required');
       if(value.fields)value.fields=Object.fromEntries(Object.entries(value.fields).filter(([key])=>STRUCTURAL_RESOURCE_FIELDS.has(key)));
-      delete value.body;value.material_may_be_available=false;
+      delete value.body;value.material_may_be_available=false;if(value.artifact_save_candidate!==undefined)value.artifact_save_candidate=false;
     }
   }
   for(const entry of value.entries??[])applyCurrentMaterialPolicy(entry);
   for(const entry of value.linked_entries??[])applyCurrentMaterialPolicy(entry);
   return value;
 }
-const blank = () => ({sources:[],source:null,type:null,entries:[],record:null,material:null,handle:null,cursors:[],page:0,next:null,sourceCut:null,coverage:null,versionAnchor:null,versionRef:null,busy:false,error:null,canReturn:false,historyLimited:false,restoredView:null});
-export function createRegistryBrowser({fetcher=globalThis.fetch,onChange=()=>{},captureView=emptyView}={}) {
+const AGENT_TEXT_SCHEMA='application/rpnh_agent_text/v1';
+const JSON_MEDIA='application/json';
+function scalarText(value){
+  if(typeof value!=='string')return false;
+  for(let i=0;i<value.length;i++){
+    const n=value.charCodeAt(i);
+    if(n>=0xD800&&n<=0xDBFF){
+      if(++i>=value.length)return false;
+      const m=value.charCodeAt(i);if(m<0xDC00||m>0xDFFF)return false;
+    }else if(n>=0xDC00&&n<=0xDFFF)return false;
+  }
+  return true;
+}
+export function literalAgentText(bytes,{content_schema_ref,media_type}={}){
+  if(content_schema_ref!==AGENT_TEXT_SCHEMA||media_type!==JSON_MEDIA)throw new Error('textRepresentationUnavailable');
+  // ignoreBOM:true retains an input BOM (JSON.parse then rejects it, as Python
+  // decode_agent_text does). Never normalize a literal or encode substitutes.
+  const carrier=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+  const value=JSON.parse(carrier);
+  if(!scalarText(value))throw new Error('textRepresentationUnavailable');
+  return value;
+}
+export function literalTextFilename(value){
+  if(!scalarText(value)||value.length===0||value.length>240||
+     /[\x00-\x1f\x7f<>:"/\\|?*]/u.test(value)||value.trim()!==value||
+     value.endsWith('.')||/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(value))return null;
+  return value;
+}
+const availablePresentation=entry=>!!entry&&entry.material_may_be_available===true&&
+  (entry.availability===undefined||entry.availability==='available')&&entry.material_access!=='explicit_delivery_required';
+/** Only the current, already disclosed exact index/record can describe a
+ * representation. This is not authority: original read/export still decides. */
+export function disclosedAgentText(state,ref){
+  const cut=state.sourceCut;
+  if(!validReference(ref)||ref.schema_version!=='rpnh/collaboration/source_resource_ref/v1'||
+     ref.source_id!==state.source||cut==null)return null;
+  const found=state.entries.filter(row=>sameReference(row.entry_ref,ref));
+  if(state.record&&sameReference(state.record.entry_ref,ref)){
+    if(!sameReference(state.record.source_cut,cut))return null;
+    found.push(state.record);
+  }
+  if(!found.length||found.some(row=>!availablePresentation(row)))return null;
+  const fields={};
+  for(const key of ['content_schema_ref','media_type','byte_count']){
+    const values=found.filter(row=>Object.hasOwn(row.fields??{},key)).map(row=>row.fields[key]);
+    if(values.length&&!values.every(value=>sameReference(value,values[0])))return null;
+    if(values.length)fields[key]=values[0];
+  }
+  if(fields.content_schema_ref!==AGENT_TEXT_SCHEMA||fields.media_type!==JSON_MEDIA||
+     (Object.hasOwn(fields,'byte_count')&&(!Number.isSafeInteger(fields.byte_count)||fields.byte_count<0)))return null;
+  return fields;
+}
+export function readablePreview(state){
+  const m=state.material;
+  if(!m||m.source_cut==null||!sameReference(m.source_cut,state.sourceCut)||
+     m.media_type!==JSON_MEDIA||!scalarText(m.body)||!Number.isSafeInteger(m.byte_count)||m.byte_count<0)return null;
+  const metadata=disclosedAgentText(state,m.entry_ref);
+  if(!metadata||(metadata.byte_count!==undefined&&metadata.byte_count!==m.byte_count))return null;
+  const bytes=new TextEncoder().encode(m.body);
+  if(bytes.byteLength!==m.byte_count)return null;
+  try{return literalAgentText(bytes,metadata);}catch{return null;}
+}
+export function readableSaveSelection(state,handle){
+  const row=state.entries.find(entry=>entry.handle===handle&&entry.artifact_save_candidate===true);
+  if(!row||!availablePresentation(row))return null;
+  if(state.record&&sameReference(state.record.entry_ref,row.entry_ref)&&state.record.artifact_save_candidate===false)return null;
+  return disclosedAgentText(state,row.entry_ref);
+}
+const blank = () => ({sources:[],source:null,type:null,entries:[],record:null,material:null,readablePreview:false,handle:null,cursors:[],page:0,next:null,sourceCut:null,coverage:null,versionAnchor:null,versionRef:null,busy:false,error:null,canReturn:false,historyLimited:false,restoredView:null});
+export function createRegistryBrowser({fetcher=globalThis.fetch,onChange=()=>{},captureView=emptyView,onArtifactSave=null}={}) {
   let state=blank(), generation=0, controller=null, current=null, listLocation=null;
   let frames=[], retainedBytes=0;
   const emit=()=>{state.canReturn=frames.length>0;onChange(state);};
@@ -82,7 +154,7 @@ export function createRegistryBrowser({fetcher=globalThis.fetch,onChange=()=>{},
     const matches=candidates.filter(entry=>entry.handle===handle);
     return matches.length&&validReference(matches[0].entry_ref)&&matches.every(entry=>sameReference(entry.entry_ref,matches[0].entry_ref))?structuredClone(matches[0].entry_ref):null;
   };
-  const clearDetail=()=>{state.record=null;state.material=null;state.handle=null;};
+  const clearDetail=()=>{state.record=null;state.material=null;state.readablePreview=false;state.handle=null;};
   const origin=()=>{if(current&&!state.busy)current.view=navigationView(captureView());return current?structuredClone(current):null;};
   function remember(frame){
     if(!frame?.list?.cursor||frame.list.cut==null)return;
@@ -97,7 +169,7 @@ export function createRegistryBrowser({fetcher=globalThis.fetch,onChange=()=>{},
   async function request(action,params,prepare,apply) {
     invalidate();const serial=generation;controller=new AbortController();
     const signal=controller.signal;
-    prepare();state.busy=true;state.error=null;state.restoredView=null;emit();
+    prepare();delete state.saveNotice;delete state.presentationError;state.busy=true;state.error=null;state.restoredView=null;emit();
     // One abort/generation boundary also covers multi-read return navigation.
     const read=async(action,params)=>{
       const query=new URLSearchParams({action,...params});
@@ -147,7 +219,7 @@ export function createRegistryBrowser({fetcher=globalThis.fetch,onChange=()=>{},
     const expected=expectedReference(handle);if(!expected)return rejectRead();
     const from=origin();
     const same=current?.detail?.action===action&&current.detail.handle===handle;
-    return request(action,{handle},()=>{if(direct)clearDetail();else state.material=null;},data=>{
+    return request(action,{handle},()=>{if(direct)clearDetail();else {state.material=null;state.readablePreview=false;}},data=>{
       if(!sameReference(expected,data.entry_ref))throw new Error('read_failed');
       if(action==='record'&&!validLinks(data.linked_entries,expected))throw new Error('read_failed');
       if(action==='material'&&typeof data.body!=='string')throw new Error('read_failed');
@@ -159,6 +231,62 @@ export function createRegistryBrowser({fetcher=globalThis.fetch,onChange=()=>{},
       // Inline preview keeps the record locator. Returning never revives its old body.
       if(direct)current={list:listLocation?structuredClone(listLocation):null,detail:{action,handle,ref:expected,cut:data.source_cut},view:emptyView()};
     });
+  }
+  async function saveExactArtifact(handle,representation='original',name='result.txt'){
+    if(state.busy||typeof onArtifactSave!=='function')return;
+    const row=state.entries.find(entry=>entry.handle===handle&&entry.artifact_save_candidate===true);
+    if(!row)return;
+    const readable=representation==='literal';
+    const textMetadata=readable?readableSaveSelection(state,handle):null;
+    const filename=readable?literalTextFilename(name):null;
+    if(readable&&(!textMetadata||!filename)){
+      delete state.saveNotice;state.presentationError=filename?'textRepresentationUnavailable':'invalidTextFilename';emit();return;
+    }
+    const expected=expectedReference(handle),cut=structuredClone(state.sourceCut);
+    if(!expected||expected.schema_version!=='rpnh/collaboration/source_resource_ref/v1'||!cut)return rejectRead();
+    invalidate();const serial=generation;controller=new AbortController();
+    const signal=controller.signal;delete state.saveNotice;delete state.presentationError;state.busy=true;state.error=null;emit();
+    try{
+      const response=await fetcher('/api/registry-artifact-save',{method:'POST',signal,cache:'no-store',
+        credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({handle})});
+      if(serial!==generation)return;
+      if(!response.ok){const data=await response.json();throw new Error(Object.hasOwn(STRINGS.en,data?.error)?data.error:'read_failed');}
+      const metadata=JSON.parse(decodeURIComponent(response.headers.get('X-RPNH-Artifact-Selection')??''));
+      if(!sameReference(metadata?.entry_ref,expected)||!sameReference(metadata?.source_cut,cut)
+        ||typeof metadata.filename!=='string'||!/^artifact-[A-Za-z0-9_-]{1,96}\.[A-Za-z0-9]{1,5}$/.test(metadata.filename)
+        ||!Number.isSafeInteger(metadata.byte_count)||metadata.byte_count<0
+        ||response.headers.get('Content-Type')!=='application/octet-stream')throw new Error('read_failed');
+      const bytes=await response.arrayBuffer();
+      if(serial!==generation)return;
+      if(bytes.byteLength!==metadata.byte_count)throw new Error('read_failed');
+      // Never retain bytes in Registry UI state or construct them from preview.
+      // The callback only requests a browser save; actual disk receipt belongs
+      // to the user's browser, not a claimed operation or material delivery.
+      if(readable){
+        let literal;
+        try{
+          if(metadata.media_type!==textMetadata.media_type||
+             (textMetadata.byte_count!==undefined&&metadata.byte_count!==textMetadata.byte_count))throw new Error();
+          literal=literalAgentText(bytes,textMetadata);
+        }catch{
+          // The original authorized receipt succeeded; this is only a display
+          // codec failure. Do not request any save, retry or change authority.
+          state.busy=false;state.presentationError='textRepresentationUnavailable';emit();return;
+        }
+        const copy=new TextEncoder().encode(literal);
+        onArtifactSave(copy.buffer,filename);
+        state.saveNotice={filename,source:expected.source_id,version:expected.ref.resource_version_id,
+          bytes:metadata.byte_count,literalBytes:copy.byteLength,representation:'literal'};
+      }else{
+        onArtifactSave(bytes,metadata.filename);
+        state.saveNotice={filename:metadata.filename,source:expected.source_id,
+          version:expected.ref.resource_version_id,bytes:metadata.byte_count};
+      }
+      state.busy=false;emit();
+    }catch(error){
+      if(serial!==generation)return;
+      reset();state.error=Object.hasOwn(STRINGS.en,error?.message)?error.message:'saveDeliveryUnknown';emit();
+    }
   }
   function returnPrevious(){
     if(state.busy||!frames.length)return;
@@ -198,11 +326,16 @@ export function createRegistryBrowser({fetcher=globalThis.fetch,onChange=()=>{},
     previous(){if(!state.busy&&state.page>0&&state.cursors[state.page-1]!=null)return page(state.page-1,state.cursors[state.page-1]);},
     record(handle){return inspect('record',handle);},
     preview(entryHandle=null){const direct=entryHandle!==null;const handle=direct?entryHandle:state.handle;if(!handle||(!direct&&!state.record?.material_may_be_available))return;return inspect('material',handle,{direct});},
-    returnPrevious,
+    returnPrevious,saveExactArtifact,
+    saveReadableArtifact(handle,name='result.txt'){return saveExactArtifact(handle,'literal',name);},
+    toggleReadablePreview(){
+      if(state.busy||readablePreview(state)===null)return;
+      state.readablePreview=!state.readablePreview;emit();
+    },
     close(){
       const reload=state.busy&&!state.entries.length&&listLocation?.cursor;
       invalidate();const view=frames.find(item=>!item.frame.detail&&sameReference(item.frame.list,listLocation))?.frame.view;
-      clearDetail();frames=[];retainedBytes=0;state.busy=false;state.historyLimited=false;
+      clearDetail();delete state.saveNotice;delete state.presentationError;frames=[];retainedBytes=0;state.busy=false;state.historyLimited=false;
       current=listLocation?{list:structuredClone(listLocation),detail:null,view:view??emptyView()}:null;
       if(reload){
         const location=structuredClone(listLocation);
@@ -305,6 +438,16 @@ export function mountRegistryBrowser(document,fetcher=globalThis.fetch){
     $('navigation-toggle').textContent=`${t('navigation')}: ${selected}`;
     $('navigation-content').hidden=compact&&!navigationExpanded;
   }
+  function textSaveControls(state,handle,parent,key){
+    if(!readableSaveSelection(state,handle))return;
+    const shell=document.createElement('div');shell.className='literal-save';
+    const label=textElement(document,'label',t('readableFilename'));
+    const name=document.createElement('input');name.type='text';name.value='result.txt';name.maxLength=240;
+    name.dataset.returnKey=key+':name';name.disabled=state.busy;label.append(name);
+    const action=button(t('readableSave'),()=>api.saveReadableArtifact(handle,name.value),key+':save');
+    action.disabled=state.busy;
+    shell.append(textElement(document,'p',t('readableHelp')),label,action);parent.append(shell);
+  }
   function render(state){
     const restoring=state.restoredView&&state.restoredView!==lastRestored;
     const view=restoring?state.restoredView:captureView();
@@ -321,7 +464,9 @@ export function mountRegistryBrowser(document,fetcher=globalThis.fetch){
     $('refresh').disabled=state.busy;
     $('return-previous').hidden=!state.canReturn;$('return-previous').disabled=state.busy;
     $('return-limit').hidden=!state.historyLimited;
-    $('status').textContent=state.error?`${t('error')} ${t(state.error)}`:state.busy?t('loading'):state.source===null?t(state.sources.length?'choose':'noSources'):'';
+    $('status').textContent=state.saveNotice?(state.saveNotice.representation==='literal'?
+      t('readableSaveRequested')+' '+state.saveNotice.filename+' · '+state.saveNotice.source+' · '+state.saveNotice.version+
+        ' ('+t('originalBytes')+': '+state.saveNotice.bytes+' B; '+t('literalBytes')+': '+state.saveNotice.literalBytes+' B)':`${t('saveRequested')} ${state.saveNotice.filename} · ${state.saveNotice.source} · ${state.saveNotice.version} (${state.saveNotice.bytes} B)`):state.presentationError?t(state.presentationError):state.error?`${t('error')} ${t(state.error)}`:state.busy?t('loading'):state.source===null?t(state.sources.length?'choose':'noSources'):'';
     $('sources').replaceChildren();
     for(const source of state.sources){
       const section=document.createElement('section');section.className='source-group';section.append(textElement(document,'h3',source.source_id));
@@ -357,6 +502,10 @@ export function mountRegistryBrowser(document,fetcher=globalThis.fetch){
       const meta=textElement(document,'p',display.facts.filter(item=>item.key!=='commit_ordinal').map(item=>`${item.key}: ${item.value}`).join(' · '));meta.className='muted';block.append(meta);
       if(entry.availability)block.append(textElement(document,'p',`${t('availability')}: ${t(entry.availability)}`));
       const actions=document.createElement('div');actions.className='entry-actions';actions.append(button(t('open'),()=>api.record(entry.handle),'entry:'+entry.handle+':record'));if(entry.material_may_be_available)actions.append(button(t('preview'),()=>api.preview(entry.handle),'entry:'+entry.handle+':material'));
+       if(entry.artifact_save_candidate===true){const save=button(t('saveArtifact'),()=>api.saveExactArtifact(entry.handle),'entry:'+entry.handle+':artifact-save');save.disabled=state.busy;actions.append(save);}
+      // No extra inspection request when the index already discloses the contract.
+      // A record-only disclosure can expose the same control below, not a new grant.
+      if(!state.record||!sameReference(state.record.entry_ref,entry.entry_ref))textSaveControls(state,entry.handle,actions,'entry:'+entry.handle+':literal');
       if(!state.versionAnchor&&state.sources.find(s=>s.source_id===state.source)?.version_query===true)technical.append(button(t('allVersions'),()=>api.versions(entry.handle),'entry:'+entry.handle+':versions'));
       technical.append(textElement(document,'pre',{entry_ref:entry.entry_ref,fields:entry.fields,
         ...(entry.availability?{availability:entry.availability,availability_as_of:entry.availability_as_of}: {})}));
@@ -400,7 +549,15 @@ export function mountRegistryBrowser(document,fetcher=globalThis.fetch){
     $('unavailable').hidden=!state.record||state.record.material_may_be_available;
     $('material-section').hidden=!state.material;
     $('material-meta').textContent=state.material?exactText({entry_ref:state.material.entry_ref,media_type:state.material.media_type,byte_count:state.material.byte_count,source_cut:state.material.source_cut}):'';
-    $('material').textContent=state.material?.body??'';
+    const literal=readablePreview(state),showLiteral=state.readablePreview&&literal!==null;
+    $('readable-preview-toggle').hidden=literal===null;
+    $('readable-preview-toggle').disabled=state.busy;
+    $('readable-preview-toggle').setAttribute('aria-pressed',String(showLiteral));
+    $('readable-preview-toggle').textContent=t(showLiteral?'rawPreview':'readablePreview');
+    $('material-mode').textContent=state.material?t(showLiteral?'readableMode':'rawMode'):'';
+    $('material').textContent=showLiteral?literal:(state.material?.body??'');
+    $('record-readable-save').replaceChildren();
+    if(state.record&&state.handle)textSaveControls(state,state.handle,$('record-readable-save'),'record:'+state.handle+':literal');
     for(const node of keyedNodes())if(node.tagName?.toLowerCase()==='details')node.open=view.expanded.includes(node.dataset.returnKey);
     if(restoring){
       lastRestored=state.restoredView;
@@ -411,7 +568,15 @@ export function mountRegistryBrowser(document,fetcher=globalThis.fetch){
     if(state.error){lastRestored=null;$('filter').value='';}
 
   }
-  const api=createRegistryBrowser({fetcher,onChange:render,captureView});
+  const browserSave=(bytes,filename)=>{
+    const view=document.defaultView;
+    if(!view?.URL?.createObjectURL||!view?.URL?.revokeObjectURL||!view?.Blob||!document.body)throw new Error('saveDeliveryUnknown');
+    const url=view.URL.createObjectURL(new view.Blob([bytes],{type:'application/octet-stream'}));
+    const anchor=document.createElement('a');anchor.href=url;anchor.download=filename;
+    anchor.hidden=true;document.body.append(anchor);
+    try{anchor.click();}finally{anchor.remove();view.setTimeout(()=>view.URL.revokeObjectURL(url),1000);}
+  };
+  const api=createRegistryBrowser({fetcher,onChange:render,captureView,onArtifactSave:browserSave});
   $('return-previous').addEventListener('click',()=>api.returnPrevious());
   $('navigation-toggle').addEventListener('click',()=>{navigationExpanded=!navigationExpanded;renderNavigation(api.state);});
   narrow?.addEventListener?.('change',()=>{
@@ -428,7 +593,7 @@ export function mountRegistryBrowser(document,fetcher=globalThis.fetch){
   $('refresh').addEventListener('click',()=>{if(!api.state.busy)openResources(true);});$('previous').addEventListener('click',()=>api.previous());$('next').addEventListener('click',()=>api.next());
   $('all-entries').addEventListener('click',()=>api.select(api.state.source,api.state.type));
   const closeDetails=()=>{api.close();if(!api.state.restoredView)$('location').focus();};
-  $('close').addEventListener('click',closeDetails);$('preview').addEventListener('click',()=>api.preview());
+  $('close').addEventListener('click',closeDetails);$('preview').addEventListener('click',()=>api.preview());$('readable-preview-toggle').addEventListener('click',()=>api.toggleReadablePreview());
   $('back').addEventListener('click',()=>{navigation++;api.dispose();});
   document.defaultView?.addEventListener('pagehide',()=>{navigation++;api.dispose();});
   document.defaultView?.addEventListener('pageshow',event=>{if(event.persisted)openResources();});

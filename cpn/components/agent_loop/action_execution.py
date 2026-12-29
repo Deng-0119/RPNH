@@ -87,7 +87,51 @@ class OptionalAgentCapabilityUnavailable(ResourceIntegrityFault):
     """Typed framework block, not a fabricated successful capability result."""
 
 
-def _read_file(*, service, execution, loop, turn, arguments, idempotency_key):
+@dataclass(slots=True)
+class _NativeReadProjection:
+    """Only the successful locator projection of one owner settlement frame."""
+
+    service: object
+    execution: object
+    loop: AgentLoopSnapshot
+    turn: AgentTurnRecord
+    context: object
+    located: tuple[LocatedAgentInput, ...] | None = None
+    enabled: bool = True
+
+    def matches(self, service, execution, loop, turn):
+        return (self.enabled and self.service is service
+                and self.execution is execution and self.loop is loop
+                and self.turn is turn)
+
+    def clear(self):
+        self.located = None
+
+    def disable(self):
+        self.clear()
+        self.enabled = False
+
+    def project(self, service, execution, loop, context):
+        # The selected tool has already performed its own original current
+        # invocation read. Only reuse the immutable projection of that scope.
+        if (not self.enabled or self.service is not service
+                or self.execution is not execution or self.loop is not loop
+                or self.context != context):
+            self.disable()
+            return service._project_workspace(execution, loop)
+        if self.located is None:
+            self.located = service._project_workspace(execution, loop)
+        return self.located
+
+
+def _read_file(*, service, execution, loop, turn, arguments, idempotency_key,
+               _native_read_projection=None):
+    if type(_native_read_projection) is _NativeReadProjection:
+        if _native_read_projection.matches(service, execution, loop, turn):
+            return service._read_input(
+                execution, loop, arguments, idempotency_key,
+                _native_read_projection=_native_read_projection)
+        _native_read_projection.disable()
     return service._read_input(execution, loop, arguments, idempotency_key)
 
 def _write_file(*, service, execution, loop, turn, arguments, idempotency_key):
@@ -137,7 +181,14 @@ def _query_environment_resources(
         execution, loop, arguments, idempotency_key)
 
 def _search_text(
-        *, service, execution, loop, turn, arguments, idempotency_key):
+        *, service, execution, loop, turn, arguments, idempotency_key,
+        _native_read_projection=None):
+    if type(_native_read_projection) is _NativeReadProjection:
+        if _native_read_projection.matches(service, execution, loop, turn):
+            return service._search_text(
+                execution, loop, arguments, idempotency_key,
+                _native_read_projection=_native_read_projection)
+        _native_read_projection.disable()
     return service._search_text(
         execution, loop, arguments, idempotency_key)
 
@@ -273,15 +324,97 @@ EXECUTION_PROVENANCE_DOCUMENT = {
 
 @dataclass(frozen=True)
 class PendingManagedAction:
-    """An owner-only settlement continuation awaiting one scheduled action.
+    """An owner-only settlement awaiting one action or its exact read group.
 
-    The gateway advances the iterator; workers only schedule ``call``. Keeping
-    the frame preserves staged builtin results until the single batch commit.
+    The gateway advances the iterator; workers only schedule the immutable
+    call or group. The owner frame retains staged builtin results until the
+    original single batch commit. The first call preserves the old contract.
     """
 
     call: object
     continuation: object
     scope: tuple
+    group: tuple = ()
+
+
+@dataclass(frozen=True)
+class _OrderedExternalRequest:
+    """Private owner frame request for exactly the current unresolved action."""
+    kind: str
+    ordinal: int
+    prepared: object
+
+
+@dataclass
+class PendingOrderedExternalAction:
+    request: _OrderedExternalRequest
+    continuation: object
+    scope: tuple
+    consumed: bool = False
+
+
+@dataclass(frozen=True)
+class OrderedExternalActionOutcome:
+    pending: PendingOrderedExternalAction
+    disposition: str
+    value: object = None
+
+
+def _native_read_projection_for(service, execution, loop, turn, actions,
+                                catalog, managed_bindings):
+    """Eligibility is local, never an authorization or early tool dispatch."""
+    if len(actions) < 2:
+        return None
+    names = set()
+    for item in actions:
+        validation, call = item.validation, item.tool_call
+        if (type(validation) is not ValidatedAgentToolAction
+                or call.action_identity_kind != "tool_call_id"
+                or validation.tool_call_id != call.tool_call_id
+                or validation.tool_name != call.tool_name
+                or validation.tool_name not in {"read_file", "search_text"}
+                or validation.tool_name not in catalog.tool_names
+                or validation.tool_name in managed_bindings):
+            return None
+        names.add(validation.tool_name)
+    from cpn.components.execution_services import ExecutionServices
+    from cpn.rpnh.registration import Registration
+    from .optional_execution import OptionalAgentLoopRegistryService
+    from .workspace import WorkspaceExecutionMixin
+
+    if (type(service) is not OptionalAgentLoopRegistryService
+            or type(getattr(service.invoke_tool, "__self__", None))
+            is not ExecutionServices
+            or getattr(service.invoke_tool, "__func__", None)
+            is not ExecutionServices._invoke_registered_tool
+            or getattr(service._read_input, "__func__", None)
+            is not WorkspaceExecutionMixin._read_input
+            or getattr(service._search_text, "__func__", None)
+            is not WorkspaceExecutionMixin._search_text
+            or getattr(service._project_workspace, "__func__", None)
+            is not WorkspaceExecutionMixin._project_workspace):
+        return None
+    registration = service.owner.registration
+    if (type(registration) is not Registration
+            or getattr(registration.resolve, "__func__", None)
+            is not Registration.resolve
+            or getattr(registration.declaration, "__func__", None)
+            is not Registration.declaration):
+        return None
+    try:
+        for name in names:
+            implementation, expected = OPTIONAL_TOOL_BINDINGS[name]
+            registered = registration.declaration("tool", name)
+            if (registration.resolve("tool", name) is not implementation
+                    or registered["identity"] != expected["identity"]
+                    or registered["contracts"] != expected["contracts"]):
+                return None
+    except Exception:
+        # Candidate selection must not move an original future ordinal error
+        # earlier. The unchanged ordinal dispatch remains the authority.
+        return None
+    return _NativeReadProjection(
+        service, execution, loop, turn, execution.operation.canonical.context)
 
 
 class ActionExecutionMixin:
@@ -302,17 +435,58 @@ class ActionExecutionMixin:
     def settle_agent_turn_actions_v1(self, loop, turn, actions, *, permitted_tool_names, idempotency_key,
                                     execution=None, timing_evidence=None, delegated_subtask_results=None,
                                     external_tool_results=None, managed_tool_outcomes=None,
-                                    tool_program_results=None, managed_turn_continuation=None):
+                                    tool_program_results=None, managed_turn_continuation=None,
+                                    ordered_external_actions=False, ordered_external_outcome=None):
         scope = (loop, turn, idempotency_key, execution)
+        if ordered_external_actions:
+            from .optional_execution import OptionalAgentLoopRegistryService
+            if (type(self) is not OptionalAgentLoopRegistryService
+                    or not callable(getattr(self, "ordered_effect_interruption_requested", None))):
+                raise ResourceIntegrityFault("ordered external settlement requires the stock owner service")
+            scope += (tuple((item.tool_call, item.validation) for item in actions),
+                      permitted_tool_names)
         pending = managed_turn_continuation
-        if pending is not None:
+        if ordered_external_outcome is not None:
+            self._execution(execution, loop)
+            outcome = ordered_external_outcome
+            if (not ordered_external_actions or pending is not None
+                    or type(outcome) is not OrderedExternalActionOutcome
+                    or type(outcome.pending) is not PendingOrderedExternalAction
+                    or outcome.pending.scope != scope or outcome.pending.consumed):
+                raise ResourceIntegrityFault("external continuation crossed its exact owner turn")
+            pending = outcome.pending
+            request = pending.request
+            if (request.ordinal < 0 or request.ordinal >= len(actions)
+                    or request.prepared != actions[request.ordinal]
+                    or outcome.disposition not in {"returned", "not_started", "interrupted"}
+                    or (outcome.disposition == "not_started" and outcome.value is not None)
+                    or (outcome.disposition == "interrupted" and request.kind == "delegate"
+                        and outcome.value is not None)
+                    or (outcome.disposition != "returned"
+                        and not self.ordered_effect_interruption_requested())):
+                raise ResourceIntegrityFault("external continuation differs from its original action")
+            pending.consumed = True
+            iterator = pending.continuation
+        elif pending is not None:
             self._execution(execution, loop)
             if not isinstance(pending, PendingManagedAction) or pending.scope != scope:
                 raise ResourceIntegrityFault("managed continuation crossed its exact turn")
             iterator = pending.continuation
-            outcome = (managed_tool_outcomes or {}).get(pending.call.ordinal)
-            if outcome is None or outcome.call_id != pending.call.call_id:
-                raise ResourceIntegrityFault("managed continuation lacks its exact outcome")
+            if pending.group:
+                supplied = managed_tool_outcomes or {}
+                group = pending.group
+                if (group[0] != pending.call
+                        or set(supplied) != {call.ordinal for call in group}
+                        or any(supplied[call.ordinal].ordinal != call.ordinal
+                               or supplied[call.ordinal].call_id != call.call_id
+                               for call in group)):
+                    raise ResourceIntegrityFault(
+                        "managed continuation lacks its exact group outcomes")
+                outcome = tuple(supplied[call.ordinal] for call in group)
+            else:
+                outcome = (managed_tool_outcomes or {}).get(pending.call.ordinal)
+                if outcome is None or outcome.call_id != pending.call.call_id:
+                    raise ResourceIntegrityFault("managed continuation lacks its exact outcome")
         else:
             iterator = self._settle_agent_turn_actions(
                 loop, turn, actions, permitted_tool_names=permitted_tool_names,
@@ -321,17 +495,100 @@ class ActionExecutionMixin:
                 delegated_subtask_results=delegated_subtask_results,
                 external_tool_results=external_tool_results,
                 managed_tool_outcomes=managed_tool_outcomes,
-                tool_program_results=tool_program_results)
+                tool_program_results=tool_program_results,
+                ordered_external_actions=ordered_external_actions)
         try:
             call = next(iterator) if pending is None else iterator.send(outcome)
         except StopIteration as completed:
             return completed.value
+        if type(call) is _OrderedExternalRequest:
+            if not ordered_external_actions:
+                raise ResourceIntegrityFault("unexpected external owner continuation")
+            return PendingOrderedExternalAction(call, iterator, scope)
+        if isinstance(call, tuple):
+            return PendingManagedAction(call[0], iterator, scope, group=call)
         return PendingManagedAction(call, iterator, scope)
+
+    def _managed_local_pre_yield(self, managed_service, managed_binding,
+                                 validation, managed_tool_outcomes):
+        """The original node-local pre-yield contract, with its original error."""
+        if managed_service is None:
+            raise ResourceIntegrityFault(
+                "managed tool lacks its node-scoped invocation service")
+        declaration = managed_service.catalog.declaration(validation.tool_name)
+        if declaration.registration_key != managed_binding.get("registration_key"):
+            raise ResourceIntegrityFault(
+                "managed service differs from the persisted node binding")
+        from cpn.plugins.api import PluginError
+        try:
+            validated = managed_service.validate_arguments(
+                validation.tool_name, validation.arguments)
+            if managed_tool_outcomes is not None:
+                self.managed_scheduler_policy.validate_declaration(declaration)
+        except PluginError as exc:
+            return declaration, None, str(exc)
+        return declaration, validated, None
+
+    def _mixed_independent_group(self, first, declaration, actions, catalog,
+                                 managed_service, managed_bindings, outcomes):
+        """Select only actual adjacent locally admissible managed reads.
+
+        Lookahead uses the immutable stored-turn inputs and the same original
+        local validation. It neither prepares nor publishes anything. An
+        invalid/unknown prospective item remains for its original ordinal,
+        which observes its original rejection or error there.
+        """
+        policy = self.managed_scheduler_policy
+        if not getattr(policy, "mixed_independent_managed_reads", False) or policy.max_in_flight < 2:
+            return (), {}
+        def eligible(call, actual_declaration):
+            access = policy._access(call)
+            return (actual_declaration.effect in {"pure", "external_read"}
+                    and not access.unknown and not access.writes)
+        if not eligible(first, declaration):
+            return (), {}
+        from cpn.plugins.managed_scheduler import ManagedToolCall
+        group = [first]
+        validated = {}
+        for ordinal in range(first.ordinal + 1, len(actions)):
+            if ordinal in outcomes:
+                break
+            action = actions[ordinal]
+            validation = action.validation
+            call = action.tool_call
+            if (not isinstance(validation, ValidatedAgentToolAction)
+                    or call.action_identity_kind != "tool_call_id"
+                    or validation.tool_name != call.tool_name
+                    or validation.tool_name not in catalog.tool_names
+                    or validation.tool_name not in managed_bindings):
+                break
+            try:
+                binding = managed_bindings[call.tool_name]
+                if binding.get("effect") not in {"pure", "external_read"}:
+                    break
+                member = ManagedToolCall(
+                    ordinal, validation.tool_name, call.action_identity_key,
+                    validation.arguments, binding["registration_key"])
+                access = policy._access(member)
+                if access.unknown or access.writes:
+                    break
+                selected, selected_validated, error = self._managed_local_pre_yield(
+                    managed_service, binding, validation, outcomes)
+                if error is not None or not eligible(member, selected):
+                    break
+            except Exception:
+                # A prospective item does not precede the current original
+                # item. Leave its real error and settlement to its own ordinal.
+                break
+            group.append(member)
+            validated[ordinal] = (selected, selected_validated)
+        return ((tuple(group), validated) if len(group) > 1 else ((), {}))
 
     def _settle_agent_turn_actions(self, loop, turn, actions, *, permitted_tool_names, idempotency_key,
                                    execution=None, timing_evidence=None, delegated_subtask_results=None,
                                    external_tool_results=None, managed_tool_outcomes=None,
-                                   tool_program_results=None):
+                                   tool_program_results=None,
+                                   ordered_external_actions=False):
         execution = self._execution(execution, loop)
         catalog = self.current_agent_tool_catalog_v1(execution)
         if permitted_tool_names != catalog.tool_names or actions != self.prepare_agent_turn_actions_v1(loop, turn):
@@ -349,7 +606,8 @@ class ActionExecutionMixin:
             item.validation.action_id for item in actions
             if isinstance(item.validation, ValidatedAgentToolAction)
             and item.validation.tool_name == "delegate_leaf"}
-        if set(delegated_subtask_results) != delegated_action_ids:
+        if (set(delegated_subtask_results) != (set() if ordered_external_actions else delegated_action_ids)
+                or (ordered_external_actions and external_tool_results)):
             raise ResourceIntegrityFault(
                 "delegated results differ from the exact parent action batch")
         event, = [
@@ -376,6 +634,13 @@ class ActionExecutionMixin:
         managed_services = getattr(self, "managed_plugin_services", {})
         managed_service = managed_services.get(managed_node_id)
         reconciliation_required = None
+        prevalidated_group_checks = {}
+        native_read_projection = None
+        if (not delegated_subtask_results and not external_tool_results
+                and not tool_program_results and managed_tool_outcomes is None
+                and not ordered_external_actions):
+            native_read_projection = _native_read_projection_for(
+                self, execution, loop, turn, actions, catalog, managed_bindings)
         for ordinal, prepared in enumerate(actions):
             validation = prepared.validation
             call = prepared.tool_call
@@ -388,11 +653,16 @@ class ActionExecutionMixin:
             managed_name = call.tool_name
             managed_binding = managed_bindings.get(managed_name, {})
             managed_action = None
+            owner_stop_detail = None
             if (reconciliation_required is not None
                     and (managed_tool_outcomes is None or ordinal not in managed_tool_outcomes)):
                 error = (
                     "tool was not dispatched after an external-write outcome "
                     "became uncertain")
+            elif (ordered_external_actions
+                    and (managed_tool_outcomes is None or ordinal not in managed_tool_outcomes)
+                    and self.ordered_effect_interruption_requested()):
+                owner_stop_detail = ""
             elif (managed_tool_outcomes is not None
                     and ordinal not in managed_tool_outcomes
                     and getattr(self, "managed_plugin_interruption_requested", lambda: False)()):
@@ -428,8 +698,21 @@ class ActionExecutionMixin:
                         raise ResourceIntegrityFault("program completion crossed its exact output resource")
                     program_block = result.block_authority
             elif validation.tool_name == "delegate_leaf":
-                result = delegated_subtask_results.get(validation.action_id)
-                if (not isinstance(result, ParentOwnedDelegatedSubtaskResult)
+                if ordered_external_actions:
+                    outcome = yield _OrderedExternalRequest("delegate", ordinal, prepared)
+                    if outcome.disposition == "not_started":
+                        owner_stop_detail = ""
+                    elif outcome.disposition == "interrupted":
+                        owner_stop_detail = " Delegated input interrupted; no terminal delegated result was established."
+                    elif outcome.disposition == "returned":
+                        result = outcome.value
+                    else:
+                        raise ResourceIntegrityFault("unknown delegated completion disposition")
+                    if owner_stop_detail is not None:
+                        result = None
+                else:
+                    result = delegated_subtask_results.get(validation.action_id)
+                if owner_stop_detail is None and (not isinstance(result, ParentOwnedDelegatedSubtaskResult)
                         or result.parent_invocation_ref != loop.invocation_ref
                         or result.parent_agent_loop_ref != self.mechanical_lifecycle.loop_ref(loop)
                         or result.parent_agent_turn_ref != turn_ref
@@ -442,108 +725,131 @@ class ActionExecutionMixin:
                             validation.action_id, idempotency_key)):
                     raise ResourceIntegrityFault(
                         "delegated result crossed its exact parent action")
-                invocation = self.kernel._exact_object(
-                    result.llm_invocation_ref,
-                    expected_type="llm_invocation_spec/v1").metadata
-                attempt = self.kernel._exact_object(
-                    result.llm_invocation_attempt_ref,
-                    expected_type="llm_invocation_attempt/v1").metadata
-                successes = tuple(
-                    event for event in
-                    self.core.event_store.list_events_by_aggregate(
-                        str(result.llm_invocation_attempt_ref.entity_id))
-                    if event.event_type == "llm_invocation_succeeded/v1")
-                if (len(successes) != 1
-                        or invocation.get("invocation_kind")
-                        != "delegated_subtask"
-                        or invocation.get("child_session_id")
-                        != result.child_session_id
-                        or invocation.get("local_sequence")
-                        != result.local_sequence
-                        or attempt.get("llm_invocation_ref")
-                        != _ref_payload(result.llm_invocation_ref)
-                        or successes[0].payload.get("llm_invocation_ref")
-                        != _ref_payload(result.llm_invocation_ref)
-                        or successes[0].payload.get(
-                            "llm_invocation_attempt_ref")
-                        != _ref_payload(result.llm_invocation_attempt_ref)):
-                    raise ResourceIntegrityFault(
-                        "delegated result lacks its exact successful call closure")
-                response_ref = _resource_from_payload(
-                    successes[0].payload["response_resource_ref"])
-                response_payload = self.kernel._read_firing_registered(
-                    self._context(loop), response_ref)
-                observed = observe_registered_llm_response(
-                    response_payload, PublishedLLMResponse(
-                        response_ref, result.llm_invocation_attempt_ref,
-                        result.llm_invocation_ref, loop.model_condition,
-                        len(response_payload), "llm_response_envelope/v1"))
-                if (observed.tool_calls
-                        or not isinstance(observed.text, str)
-                        or not observed.text.strip()):
-                    raise ResourceIntegrityFault(
-                        "delegated parent result is not concrete terminal text")
-                delegated_terminal_responses[validation.action_id] = (
-                    result, response_ref, observed.text)
-                refs = (result.result_resource_ref.as_version_ref(),)
-                metadata = {
-                    "kind": "parent_owned_delegated_subtask_result/v1",
-                    "result_resource_ref": _resource_payload(
-                        result.result_resource_ref),
-                    "child_session_id": result.child_session_id,
-                    "local_sequence": result.local_sequence,
-                    "llm_invocation_ref": _ref_payload(
-                        result.llm_invocation_ref),
-                    "llm_invocation_attempt_ref": _ref_payload(
-                        result.llm_invocation_attempt_ref),
-                }
+                if owner_stop_detail is None:
+                    invocation = self.kernel._exact_object(
+                        result.llm_invocation_ref,
+                        expected_type="llm_invocation_spec/v1").metadata
+                    attempt = self.kernel._exact_object(
+                        result.llm_invocation_attempt_ref,
+                        expected_type="llm_invocation_attempt/v1").metadata
+                    successes = tuple(
+                        event for event in
+                        self.core.event_store.list_events_by_aggregate(
+                            str(result.llm_invocation_attempt_ref.entity_id))
+                        if event.event_type == "llm_invocation_succeeded/v1")
+                    if (len(successes) != 1
+                            or invocation.get("invocation_kind")
+                            != "delegated_subtask"
+                            or invocation.get("child_session_id")
+                            != result.child_session_id
+                            or invocation.get("local_sequence")
+                            != result.local_sequence
+                            or attempt.get("llm_invocation_ref")
+                            != _ref_payload(result.llm_invocation_ref)
+                            or successes[0].payload.get("llm_invocation_ref")
+                            != _ref_payload(result.llm_invocation_ref)
+                            or successes[0].payload.get(
+                                "llm_invocation_attempt_ref")
+                            != _ref_payload(result.llm_invocation_attempt_ref)):
+                        raise ResourceIntegrityFault(
+                            "delegated result lacks its exact successful call closure")
+                    response_ref = _resource_from_payload(
+                        successes[0].payload["response_resource_ref"])
+                    response_payload = self.kernel._read_firing_registered(
+                        self._context(loop), response_ref)
+                    observed = observe_registered_llm_response(
+                        response_payload, PublishedLLMResponse(
+                            response_ref, result.llm_invocation_attempt_ref,
+                            result.llm_invocation_ref, loop.model_condition,
+                            len(response_payload), "llm_response_envelope/v1"))
+                    if (observed.tool_calls
+                            or not isinstance(observed.text, str)
+                            or not observed.text.strip()):
+                        raise ResourceIntegrityFault(
+                            "delegated parent result is not concrete terminal text")
+                    delegated_terminal_responses[validation.action_id] = (
+                        result, response_ref, observed.text)
+                    refs = (result.result_resource_ref.as_version_ref(),)
+                    metadata = {
+                        "kind": "parent_owned_delegated_subtask_result/v1",
+                        "result_resource_ref": _resource_payload(
+                            result.result_resource_ref),
+                        "child_session_id": result.child_session_id,
+                        "local_sequence": result.local_sequence,
+                        "llm_invocation_ref": _ref_payload(
+                            result.llm_invocation_ref),
+                        "llm_invocation_attempt_ref": _ref_payload(
+                            result.llm_invocation_attempt_ref),
+                    }
             elif validation.tool_name == "workspace":
-                result = (external_tool_results or {}).get(
-                    validation.action_id)
+                if ordered_external_actions:
+                    outcome = yield _OrderedExternalRequest("workspace", ordinal, prepared)
+                    result = outcome.value
+                    if outcome.disposition == "not_started":
+                        owner_stop_detail = ""
+                    elif outcome.disposition == "interrupted":
+                        if (not isinstance(result, Mapping)
+                                or result.get("status") != "interrupted"
+                                or type(result.get("command_started")) is not bool
+                                or (result.get("exit_code") is not None
+                                    and type(result["exit_code"]) is not int)):
+                            raise ResourceIntegrityFault("interrupted worker returned no exact mechanical observation")
+                        owner_stop_detail = (" Workspace execution returned status=interrupted, "
+                            f"command_started={str(result['command_started']).lower()}, "
+                            f"exit_code={result['exit_code'] if result['exit_code'] is not None else 'null'}; "
+                            "current private workspace restored to its preceding action boundary.")
+                    elif outcome.disposition != "returned":
+                        raise ResourceIntegrityFault("unknown workspace completion disposition")
+                else:
+                    result = (external_tool_results or {}).get(validation.action_id)
                 expected_fields = {
                     "status", "exit_code", "stdout", "stderr",
                     "output_truncated", "command_started",
                 }
-                if (not isinstance(result, Mapping)
-                        or set(result) != expected_fields):
-                    raise ResourceIntegrityFault(
-                        "workspace action lacks its worker execution result")
-                refs, metadata = (), {
-                    "kind": "workspace_execution/v1", **dict(result)}
+                if owner_stop_detail is None:
+                    if (not isinstance(result, Mapping)
+                            or set(result) != expected_fields):
+                        raise ResourceIntegrityFault(
+                            "workspace action lacks its worker execution result")
+                    refs, metadata = (), {
+                        "kind": "workspace_execution/v1", **dict(result)}
+                elif result is not None and set(result) != expected_fields:
+                    raise ResourceIntegrityFault("interrupted workspace result differs from its mechanical contract")
             elif validation.tool_name in managed_bindings:
-                if managed_service is None:
-                    raise ResourceIntegrityFault(
-                        "managed tool lacks its node-scoped invocation service")
-                declaration = managed_service.catalog.declaration(
-                    validation.tool_name)
-                if (declaration.registration_key
-                        != managed_binding.get("registration_key")):
-                    raise ResourceIntegrityFault(
-                        "managed service differs from the persisted node binding")
-                from cpn.plugins.api import PluginError
-                try:
-                    managed_service.validate_arguments(
-                        validation.tool_name, validation.arguments)
-                    if managed_tool_outcomes is not None:
-                        # Policy rejection has no admission receipt. Close it
-                        # before suspension or durable-result observation.
-                        self.managed_scheduler_policy.validate_declaration(declaration)
-                except PluginError as exc:
-                    error = str(exc)
+                if ordinal in prevalidated_group_checks:
+                    # Same immutable turn and selected owner policy; each real
+                    # prepare/finish still applies the original authority and
+                    # receipt contract. Reuse only the local successful check.
+                    declaration, validated = prevalidated_group_checks.pop(ordinal)
+                else:
+                    declaration, validated, error = self._managed_local_pre_yield(
+                        managed_service, managed_binding, validation,
+                        managed_tool_outcomes)
                 if (error is None and managed_tool_outcomes is not None
                         and ordinal not in managed_tool_outcomes):
                     from cpn.plugins.managed_scheduler import ManagedToolCall
-                    outcome = yield ManagedToolCall(
+                    first = ManagedToolCall(
                         ordinal, validation.tool_name, call.action_identity_key,
                         validation.arguments, declaration.registration_key)
-                    managed_tool_outcomes[ordinal] = outcome
+                    group, local_validations = (), {}
+                    if (call.action_identity_kind == "tool_call_id"
+                            and validation.tool_name == call.tool_name):
+                        group, local_validations = self._mixed_independent_group(
+                            first, declaration, actions, catalog,
+                            managed_service, managed_bindings,
+                            managed_tool_outcomes)
+                    if group:
+                        group_outcomes = yield group
+                        managed_tool_outcomes.update(
+                            (item.ordinal, item) for item in group_outcomes)
+                        prevalidated_group_checks.update(local_validations)
+                    else:
+                        outcome = yield first
+                        managed_tool_outcomes[ordinal] = outcome
                 if error is None and managed_tool_outcomes is not None:
                     outcome = managed_tool_outcomes.get(ordinal)
                     if outcome is None or outcome.call_id != call.action_identity_key:
                         raise ResourceIntegrityFault("managed batch lacks its exact ordinal outcome")
-                    if outcome.not_started:
-                        error_code = "managed_not_dispatched"
-                        error = "managed call was not dispatched after batch stop"
                 if error is None:
                     try:
                         if managed_tool_outcomes is None:
@@ -558,45 +864,80 @@ class ActionExecutionMixin:
                             outcome = managed_tool_outcomes.get(ordinal)
                             if outcome is None or outcome.call_id != call.action_identity_key:
                                 raise ResourceIntegrityFault("managed batch lacks its exact ordinal outcome")
-                            key, receipt_refs = managed_service._refs(
-                                execution, call.action_identity_key)
-                            # The owner reads its durable observation again;
-                            # a worker-returned aggregate is not publication
-                            # authority for a managed output or failure.
-                            result = managed_service._existing(
-                                execution, declaration, call.action_identity_key,
-                                validation.arguments, key, receipt_refs)
-                            if not isinstance(result, Mapping):
-                                raise ResourceIntegrityFault("managed batch returned no durable result")
-                            if outcome.error is not None or result != outcome.result:
-                                raise ResourceIntegrityFault("managed batch differs from its durable receipt")
-                        managed_action = {
-                            "provider_name": declaration.name,
-                            "registration_key": declaration.registration_key,
-                            "selector": declaration.selector,
-                            **managed_identity_fields(declaration.identity),
-                            "effect": declaration.effect,
-                            "outcome": "returned",
-                            "request_admission_receipt_ref": result[
-                                "started_receipt_ref"],
-                            "admitted_at_utc": result["admitted_at_utc"],
-                            "started_receipt_ref": result[
-                                "started_receipt_ref"],
-                            "terminal_receipt_ref": result[
-                                "terminal_receipt_ref"],
-                            "model_visible_result_ref": None,
-                            "non_delivery_reason": (
-                                "provider_delivery_not_recorded"),
-                            "output": result["output"],
-                            "error": None,
-                            "max_result_bytes": declaration.max_result_bytes,
-                        }
-                        metadata = {
-                            "kind": "managed_native_plugin_result/v1",
-                            "output": result["output"],
-                            "terminal_receipt_ref": result[
-                                "terminal_receipt_ref"],
-                        }
+                            from .managed_execution import _selected_owner_member_scope
+                            from cpn.plugins.managed_scheduler import ManagedToolOutcome
+                            member_scope = _selected_owner_member_scope(
+                                loop, turn, ordinal, call.action_identity_key,
+                                declaration.registration_key)
+                            from cpn.plugins.managed_tools import ManagedPluginInvocationService
+                            selected_ordinary = type(managed_service) is ManagedPluginInvocationService
+                            marked = (selected_ordinary and outcome.error is not None and
+                                managed_service._has_selected_preclaim_source(outcome.error, member_scope))
+                            if not selected_ordinary and outcome.not_started:
+                                # Preserve the original behavior for a different
+                                # caller/service, not a new receipt contract.
+                                result = None
+                                error_code = "managed_not_dispatched"
+                                error = "managed call was not dispatched after batch stop"
+                            elif outcome.not_started or marked:
+                                if (type(outcome) is not ManagedToolOutcome
+                                        or outcome.ordinal != ordinal):
+                                    raise ResourceIntegrityFault(
+                                        "managed batch lacks its actual selected member outcome")
+                                _declared, _plugin, _operation, validated_arguments = validated
+                                result, preclaim = managed_service._observe_selected_stopped_or_preclaim_member(
+                                    execution, declaration, call.action_identity_key,
+                                    validated_arguments, member_scope,
+                                    preclaim_error=outcome.error if marked else None)
+                                if result is None:
+                                    error_code = "managed_not_dispatched"
+                                    error = ("managed call was not dispatched for this selected request: "
+                                             + preclaim + "; only the actual Owner may resolve the account requirement"
+                                             if preclaim is not None else
+                                             "managed call was not dispatched after batch stop")
+                                elif not isinstance(result, Mapping):
+                                    raise ResourceIntegrityFault(
+                                        "managed selected observation returned no exact durable result")
+                            else:
+                                key, receipt_refs = managed_service._refs(
+                                    execution, call.action_identity_key)
+                                # Original normal aggregate comparison remains
+                                # strict; worker return is not publication authority.
+                                result = managed_service._existing(
+                                    execution, declaration, call.action_identity_key,
+                                    validation.arguments, key, receipt_refs)
+                                if not isinstance(result, Mapping):
+                                    raise ResourceIntegrityFault("managed batch returned no durable result")
+                                if outcome.error is not None or result != outcome.result:
+                                    raise ResourceIntegrityFault("managed batch differs from its durable receipt")
+                        if error is None:
+                            managed_action = {
+                                "provider_name": declaration.name,
+                                "registration_key": declaration.registration_key,
+                                "selector": declaration.selector,
+                                **managed_identity_fields(declaration.identity),
+                                "effect": declaration.effect,
+                                "outcome": "returned",
+                                "request_admission_receipt_ref": result[
+                                    "started_receipt_ref"],
+                                "admitted_at_utc": result["admitted_at_utc"],
+                                "started_receipt_ref": result[
+                                    "started_receipt_ref"],
+                                "terminal_receipt_ref": result[
+                                    "terminal_receipt_ref"],
+                                "model_visible_result_ref": None,
+                                "non_delivery_reason": (
+                                    "provider_delivery_not_recorded"),
+                                "output": result["output"],
+                                "error": None,
+                                "max_result_bytes": declaration.max_result_bytes,
+                            }
+                            metadata = {
+                                "kind": "managed_native_plugin_result/v1",
+                                "output": result["output"],
+                                "terminal_receipt_ref": result[
+                                    "terminal_receipt_ref"],
+                            }
                     except Exception as exc:
                         from cpn.plugins.managed_tools import (
                             ManagedPluginInvocationFailed,
@@ -651,16 +992,43 @@ class ActionExecutionMixin:
                     if validation.tool_name in {
                         "write_file", "submit_candidate", "complete_interaction"}
                     else loop)
-                try:
-                    refs, metadata = self.invoke_tool(execution, validation.tool_name,
-                        identity=registered["identity"], contracts=registered["contracts"], kwargs={
+                if validation.tool_name == "complete_interaction" and ordinal + 1 < len(actions):
+                    # Keep the same HOST authority gate, but never validate or
+                    # publish a completion bundle at a nonfinal ordinal.
+                    from cpn.components.execution_services import resolve_registered_tool
+                    resolve_registered_tool(
+                        self.owner, self.kernel, self.repository, execution, validation.tool_name,
+                        identity=registered["identity"], contracts=registered["contracts"])
+                    error = "complete_interaction must be the final tool call"
+                else:
+                    try:
+                        tool_kwargs = {
                             "service": self, "execution": execution, "loop": tool_loop, "turn": turn,
-                            "arguments": validation.arguments, "idempotency_key": f"{idempotency_key}:tool:{ordinal}"})
-                    if validation.tool_name == "complete_interaction":
-                        state = AgentLoopState.COMPLETED
-                except (ValueError, ResourcePayloadSchemaViolation, FiringContentContractError) as exc:
-                    error = str(exc)
-            if error:
+                            "arguments": validation.arguments, "idempotency_key": f"{idempotency_key}:tool:{ordinal}"}
+                        if native_read_projection is not None and native_read_projection.enabled:
+                            tool_kwargs["_native_read_projection"] = native_read_projection
+                        refs, metadata = self.invoke_tool(execution, validation.tool_name,
+                            identity=registered["identity"], contracts=registered["contracts"], kwargs=tool_kwargs)
+                        if validation.tool_name == "complete_interaction":
+                            state = AgentLoopState.COMPLETED
+                    except (ValueError, ResourcePayloadSchemaViolation, FiringContentContractError) as exc:
+                        if native_read_projection is not None:
+                            native_read_projection.clear()
+                        error = str(exc)
+                    except BaseException:
+                        if native_read_projection is not None:
+                            native_read_projection.disable()
+                        raise
+            if owner_stop_detail is not None:
+                record, _action_ref, error_document = (
+                    self.mechanical_lifecycle.owner_interrupted_rejection(
+                        loop=loop, turn_ref=turn_ref, turn_sequence=turn.sequence,
+                        prepared_action=prepared, idempotency_key=idempotency_key))
+                if owner_stop_detail:
+                    error_document["detail"] += owner_stop_detail
+                error_documents.append((record.tool_error_ref, error_document))
+                state = record.state
+            elif error:
                 record, _action_ref, error_document = (
                     self.mechanical_lifecycle.model_correctable_rejection(
                         loop=loop, turn_ref=turn_ref,
@@ -726,6 +1094,8 @@ class ActionExecutionMixin:
             current = replace(current, state=state, written_resource_refs=written)
             records.append(record)
 
+        if native_read_projection is not None:
+            native_read_projection.disable()
         final_state = (AgentLoopState.COMPLETED
                        if records[-1].state == AgentLoopState.COMPLETED
                        else AgentLoopState.WAITING_FOR_LLM)

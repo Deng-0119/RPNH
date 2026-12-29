@@ -418,6 +418,8 @@ def resume_pending_edit(registration: Registration, *, run_dir, model_condition,
     selected = _preflight(preflight, registration, **selector)
     if isinstance(selected, PendingEditResumeResult):
         return selected
+    from .owner_commands import _require_supported_message_profile_resume
+    _require_supported_message_profile_resume(preflight)
     # Only this exact candidate will become executable. The old base may be
     # historical, and receipt-only outcomes above do not require its runtime.
     # Reuse the original validated net and read cut; the writer pass below

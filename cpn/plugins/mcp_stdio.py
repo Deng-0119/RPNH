@@ -68,6 +68,10 @@ class _State:
     discovery: bool = False
     discovery_request_id: int | str | None = None
     discovery_response_received: bool = False
+    # Observation ordinal is local to the physical connection, not a binding
+    # version or an authorization. Never share it with another invocation.
+    tool_catalog_change_seq: int = 0
+    selected_verified_catalog_seq: int | None = None
 
 
 def _record_complete_response(document, state):
@@ -188,6 +192,19 @@ async def _stdio(deployment, environment, state, sdk):
                         message = types.JSONRPCMessage.model_validate(parsed)
                     except Exception as exc:
                         raise MCPBridgeFailure("mcp_protocol_invalid") from exc
+                    root = message.root
+                    if (isinstance(root, types.JSONRPCNotification)
+                            and root.method == "notifications/tools/list_changed"):
+                        try:
+                            notice = types.ServerNotification.model_validate(
+                                root.model_dump(by_alias=True, mode="json", exclude_none=True))
+                        except ValueError:
+                            # Preserve the SDK's original invalid notification
+                            # handling; an unvalidated signal is not a change.
+                            pass
+                        else:
+                            if isinstance(notice.root, types.ToolListChangedNotification):
+                                state.tool_catalog_change_seq += 1
                     await inbound.send(SessionMessage(message))
                 if len(buffer) > deployment.max_frame_bytes:
                     raise MCPBridgeFailure("mcp_frame_limit_exceeded")
@@ -199,6 +216,14 @@ async def _stdio(deployment, environment, state, sdk):
                     by_alias=True, exclude_none=True).encode("utf-8")
                 if len(payload) > deployment.max_frame_bytes:
                     raise MCPBridgeFailure("mcp_request_limit_exceeded")
+                if (getattr(item.message.root, "method", None) == "tools/call"
+                        and (state.selected_verified_catalog_seq is None
+                             or state.selected_verified_catalog_seq != state.tool_catalog_change_seq)):
+                    # A legal signal actually observed before this synchronous
+                    # send-admission point invalidates the selected catalog.
+                    # No tool send or requeue has happened. A future signal
+                    # after admission cannot retroactively cancel a write.
+                    raise MCPBridgeFailure("mcp_catalog_unstable")
                 if isinstance(item.message.root, types.JSONRPCRequest):
                     state.last_request_id = item.message.root.id
                 if getattr(item.message.root, "method", None) == "tools/call":
@@ -277,6 +302,18 @@ async def _list_all(session, deployment, sdk):
         seen_cursors.add(cursor)
 
 
+async def _list_observed_current(session, deployment, sdk, state):
+    # Full original pagination and strict validation for each attempt. Only
+    # an already-observed legal change discards a completed catalog and allows
+    # one fresh list. Original structural/transport failures are not retried.
+    for _ in range(2):
+        seq = state.tool_catalog_change_seq
+        catalog = await _list_all(session, deployment, sdk)
+        if seq == state.tool_catalog_change_seq:
+            return catalog, seq
+    raise MCPBridgeFailure("mcp_catalog_unstable")
+
+
 def _failure_code(error):
     if isinstance(error, MCPBridgeFailure):
         return error.code
@@ -299,7 +336,8 @@ def invoke_selected(deployment: StdioDeployment, selection: SelectedTool | None,
 
     selection=None performs discovery only. A selection requires the same tool
     document on this connection before its single tools/call. Discovery failure
-    never returns an empty or complete catalog. No request retry is performed.
+    never returns an empty or complete catalog. An observed legal catalog
+    change permits one fresh read-only listing, never a tool request retry.
     """
     if os.name != "posix":
         raise MCPBridgeFailure("mcp_platform_not_implemented")
@@ -329,7 +367,7 @@ def invoke_selected(deployment: StdioDeployment, selection: SelectedTool | None,
                         raise MCPBridgeFailure("mcp_protocol_version_unsupported")
                     if initialized.capabilities.tools is None:
                         raise MCPBridgeFailure("mcp_tools_not_supported")
-                    observed = await _list_all(session, deployment, sdk)
+                    observed, catalog_seq = await _list_observed_current(session, deployment, sdk, state)
                     if selection is None:
                         if len(canonical(observed)) > deployment.max_result_bytes:
                             raise MCPBridgeFailure("mcp_result_limit_exceeded")
@@ -341,6 +379,7 @@ def invoke_selected(deployment: StdioDeployment, selection: SelectedTool | None,
                     if len(matches) != 1:
                         raise MCPBridgeFailure("mcp_selected_tool_missing")
                     selection.require_same_document(matches[0])
+                    state.selected_verified_catalog_seq = catalog_seq
                     # Public low-level SDK request: no high-level relist/retry or
                     # validation that discards a complete isError/invalid response.
                     request = types.ClientRequest(types.CallToolRequest(

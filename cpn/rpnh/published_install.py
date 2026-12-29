@@ -3,7 +3,7 @@
 The review request is data, not a saved authorization. Each execution resolves
 the fixed official coordinates again and acquires every selected asset by its
 observed asset ID. The original installer owns preparation, probes, EX and the
-current commit. Explicit mcp/skills Python extras use the same exact material
+current commit. Explicit mcp/skills/stream-openai Python extras use the same exact material
 binding. Same-release reconfiguration preserves the original payload and
 predecessor. V4 binds every selected managed frontend and both exact endpoint
 selections for same-release changes; this entry does not grant cross-release
@@ -35,7 +35,7 @@ from .updates import CHANNELS, RELEASES_URL
 REQUEST_SCHEMA = "rpnh/published_bootstrap/v1"
 RECONFIGURE_SCHEMA = "rpnh/published_reconfigure/v1"
 MAX_MATERIAL_BYTES = 512 * 1024 * 1024
-BOOTSTRAP_EXTRAS = frozenset({"mcp", "skills"})
+BOOTSTRAP_EXTRAS = frozenset({"mcp", "skills", "stream-openai"})
 _BASIC_COMPONENTS = {"basic": {"profile": "builtin", "binding": {"kind": "managed"}}}
 _ACQUISITION_KEY = object()
 
@@ -135,7 +135,7 @@ def inspect_bootstrap(*, release: str, channel: str, platform: dict,
         raise PublishedBootstrapError("bootstrap root_extras requires an explicit extra-name sequence")
     extras = list(selected_root_extras({"root_extras": list(root_extras)}))
     if set(extras) - BOOTSTRAP_EXTRAS:
-        raise PublishedBootstrapError("bootstrap supports only explicit mcp and skills Python extras")
+        raise PublishedBootstrapError("bootstrap supports only explicit mcp, skills and stream-openai Python extras")
     release = _release_tag(release)
     if channel not in CHANNELS:
         raise PublishedBootstrapError("unknown release channel")

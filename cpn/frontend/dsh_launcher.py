@@ -230,17 +230,23 @@ def run_dsh_frontend(
         root: Path, execution: Path, *, resume: bool = False,
         source: Path | None = None, open_browser: bool = True,
         compatibility_profile: str | None = None,
+        stable_frontend_messages: bool = False,
+        dsh_selected_text_agent: bool = False,
 ) -> int:
     from cpn.rpnh.update_install import lifecycle_lease
     with lifecycle_lease():
         return _run_dsh_frontend(root, execution, resume=resume, source=source,
-                                 open_browser=open_browser, compatibility_profile=compatibility_profile)
+                                 open_browser=open_browser, compatibility_profile=compatibility_profile,
+                                 stable_frontend_messages=stable_frontend_messages,
+                                 dsh_selected_text_agent=dsh_selected_text_agent)
 
 
 def _run_dsh_frontend(
         root: Path, execution: Path, *, resume: bool = False,
         source: Path | None = None, open_browser: bool = True,
         compatibility_profile: str | None = None,
+        stable_frontend_messages: bool = False,
+        dsh_selected_text_agent: bool = False,
 ) -> int:
     from cpn.frontend.dsh_rpc import DshFrontendRPC
     with tempfile.TemporaryDirectory(prefix="rpnh-dsh-frontend-") as directory:
@@ -258,11 +264,14 @@ def _run_dsh_frontend(
         env["TSX_TSCONFIG_PATH"] = str(source / "rpnh-frontend/tsconfig.json")
         env["TSX_DISABLE_CACHE"] = "1"
         gateway = FrontendGateway(
-            lambda: RegistryFrontendApplication(root, execution, resume=resume, frontend="dsh"))
+            lambda: RegistryFrontendApplication(root, execution, resume=resume, frontend="dsh",
+                                                stable_frontend_messages=stable_frontend_messages,
+                                                dsh_selected_text_agent=dsh_selected_text_agent))
         try:
             rows = gateway.call("snapshot")
             sid = rows[0]["id"] if rows else gateway.call("create_session")
-            bridge = DshFrontendRPC(gateway, sid)
+            bridge = DshFrontendRPC(gateway, sid, stable_frontend_messages=stable_frontend_messages,
+                                    dsh_selected_text_agent=dsh_selected_text_agent)
             with ExitStack() as stack:
                 client_read, owner_write = os.pipe()
                 owner_read, client_write = os.pipe()

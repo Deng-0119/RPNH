@@ -129,6 +129,32 @@ class LLMInputPortFailure(RuntimeError):
         self.failure_code = failure_code
 
 
+# Closed safe outward codes for the actual selected stock parser paths.
+# Other adapter errors keep their original handling and private diagnostics.
+_OPTIONAL_PRE_RETURN_PROTOCOL_CODES = frozenset({
+    "ResponseEnvelopeError",
+    "response_normalization_response_protocol_invalid",
+})
+_OPTIONAL_PRE_RETURN_PHASES = {
+    "llm_adapter_pre_return_normal": "normal_turn",
+    "llm_adapter_pre_return_compaction": "context_compaction",
+    "llm_adapter_pre_return_delegated": "delegated_subtask",
+}
+
+
+class _RegisteredOptionalPreReturnProtocolFailure(LLMInputPortFailure):
+    """In-memory evidence of this authorized adapter call, not a raw receipt."""
+
+    def __init__(self, original: LLMInputPortFailure, *, attempt: LLMCallAttempt,
+                 execution_lease_ref: VersionRef) -> None:
+        super().__init__(original.disposition,
+                         submission_state=original.submission_state,
+                         failure_code=original.failure_code)
+        self.attempt_ref = attempt.attempt_ref
+        self.invocation_ref = attempt.invocation_ref
+        self.execution_lease_ref = execution_lease_ref
+
+
 class LLMInputPortInterrupted(RuntimeError):
     """Owner stop cancelled one in-flight physical input operation.
 

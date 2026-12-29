@@ -116,6 +116,27 @@ export function observationContext(frame) {
     });
 }
 export function scope(frame) { return stable([frame.source.task_id ?? null, frame.source.run_dir ?? null, frame.source.net_ref ?? null]); }
+// Only a pair's public, actual six source fields; not a native run/gen identity.
+export function sameLivePairSource(frame, page) {
+    const source=frame?.source, other=page?.source;
+    const keys=['mode','run_dir','task_id','net_ref','verified_head_ordinal','writer_fencing_epoch'];
+    return frame?.position?.mode==='live' && source?.mode==='registry_current'
+        && other != null && keys.every(key => source[key] != null && other[key] != null
+            && stable(source[key])===stable(other[key]));
+}
+// Caller has already checked the original frame ticket. A newer independent
+// history read invalidates the pair; a render's single scope reset permits a
+// new-scope standalone read, never merging the old pair's page.
+export function livePairHistoryAction(issued, current, historySerial, paired) {
+    if (!issued || !current || current.position?.mode!=='live')
+        return 'skip';
+    const changed=scope({source:issued.source})!==scope(current);
+    if (changed)
+        return historySerial===issued.historySerial+1?'standalone':'skip';
+    if (historySerial!==issued.historySerial)
+        return 'skip';
+    return paired?'pair':'standalone';
+}
 const namePart = id => String(id).replace(/\.run$/, '').split('.').join(' · ').replaceAll('_', ' ') || String(id);
 export function nodePresentation(node, frame) {
     const metadata = frame.presentation?.nodes?.[node.id] ?? {};

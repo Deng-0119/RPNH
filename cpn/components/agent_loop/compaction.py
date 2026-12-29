@@ -84,6 +84,7 @@ class CompactionRecordsMechanicsMixin:
                 expected_type="agent_context_compaction/v3").metadata)
             waiting = self.hydrate_loop(
                 _version_from_payload(value["agent_loop_ref"]))
+            self.current_loop(waiting)
             expected = dict(document_factory(waiting, compaction_ref))
             if (value != expected
                     or value.get("llm_invocation_ref")
@@ -219,7 +220,9 @@ class CompactionRecordsMechanicsMixin:
 
 import time
 
-from cpn.rpnh.llm_contracts import LLMInputPortFailure
+from cpn.rpnh.llm_contracts import (
+    LLMInputPortFailure, _RegisteredOptionalPreReturnProtocolFailure,
+)
 from cpn.rpnh.response_protocol import LLMResponseProtocolError
 from .compact import ContextPressurePolicy, ContextReductionSettings, TOOL_BATCH_BYTE_LIMIT
 from .models import (
@@ -229,6 +232,7 @@ from .service import (
     CompletedAgentContextCompaction, CompletedAgentLLMInvocation,
     PreparedAgentContextCompaction, PreparedAgentLLMTurn,
     PreparedParentOwnedDelegatedSubtaskCall, _LLMExecutionBlock,
+    _block_selected_adapter_pre_return,
 )
 
 
@@ -360,10 +364,69 @@ class CompactionExecutionMixin:
                             invocation["request_resource_ref"])))
             except (KeyError, TypeError, ValueError, json.JSONDecodeError):
                 previous_request_bytes = previous_input_tokens = None
-        return should_compact(
-            pressure_policy, self._envelope(prepared_context, catalog),
+        current_envelope = self._envelope(prepared_context, catalog)
+        required = should_compact(
+            pressure_policy, current_envelope,
             previous_request_bytes=previous_request_bytes,
             previous_input_tokens=previous_input_tokens)
+        if not required:
+            return False
+        if self.mechanical_lifecycle.current_normal_provider_registered(loop):
+            return False
+        source = prepared_context.context_pressure_source_overlay_ref
+        if source is not None:
+            chain = self.mechanical_lifecycle.context_overlay_chain(loop)
+            if not chain or chain[-1].compaction_ref != source:
+                raise ResourceIntegrityFault("context pressure source crossed the current chain")
+            latest = chain[-1]
+            if latest.trigger_reason == "context_pressure":
+                # A compaction's own replacement summary is not fresh
+                # input. Compare actual source references and static inputs
+                # at this semantic slot; a new authorized input version can
+                # create a new cut, not a mere Loop revision or summary.
+                if self._pressure_replacement_only(loop, latest,
+                        prepared_context=prepared_context,
+                        current_envelope=current_envelope):
+                    return False
+        return True
+
+    def _pressure_source_recipe_if_unchanged(self, loop, overlay, *,
+                                             prompt_ref, target_ref, located_inputs):
+        if overlay.last_turn_sequence + 1 != loop.next_turn_sequence:
+            return None
+        inv = self.mechanical_lifecycle.exact_object_document(
+            overlay.llm_invocation_ref, expected_type="llm_invocation_spec/v1")
+        context = self._context(loop)
+        request_ref = _resource_from_payload(inv["request_resource_ref"])
+        request = self.kernel._firing_prepared(context, request_ref)
+        previous_refs = request.metadata["reference_provenance"]["input_resource_refs"]
+        current_refs = [_ref_payload(ref.as_version_ref()) for ref in sorted(
+            (prompt_ref, loop.tool_catalog_ref,
+             *(item.resource_ref for item in located_inputs)),
+            key=lambda item: canonical_json(_resource_payload(item)))]
+        if (previous_refs != current_refs
+                or inv["llm_input_target_ref"] != _resource_payload(target_ref)):
+            return None
+        return json.loads(self.kernel._read_firing_registered(context, request_ref))
+
+    def _pressure_replacement_only(self, loop, overlay, *, prepared_context, current_envelope):
+        old = self._pressure_source_recipe_if_unchanged(loop, overlay,
+            prompt_ref=prepared_context.prompt_ref, target_ref=prepared_context.target_ref,
+            located_inputs=prepared_context.initialization.located_inputs)
+        if old is None:
+            return False
+        now = json.loads(current_envelope)
+        if (old["source_prompt_ref"] != now["source_prompt_ref"]
+                or old["tool_catalog_ref"] != now["tool_catalog_ref"]
+                or old["model"] != now["model_condition"]
+                or old["max_tokens"] != now["max_output_tokens"]
+                or old["tools"] != now["tools"]):
+            raise ResourceIntegrityFault(
+                "unchanged registered pressure inputs differ from their exact material")
+        # The system initialization may legitimately include the role cap
+        # observation. Without a changed registered input, this is not scope
+        # for another checkpoint; use the existing normal/stop protocol.
+        return True
 
     @staticmethod
     def _compaction_ref(compaction_id):
@@ -479,6 +542,17 @@ class CompactionExecutionMixin:
             raise ResourceIntegrityFault(
                 "compaction crossed its exact tool catalog")
 
+        selected_delivery = reduction_settings.registry_catalog_delivery_mode is not None
+        selected_mirror = reduction_settings.mcp_semantic_mirror_mode is not None
+        mirrors = [] if selected_mirror else None
+        if selected_delivery or selected_mirror:
+            from .optional_execution import OptionalAgentLoopRegistryService
+            from .mechanical_lifecycle import AgentLoopMechanicalLifecycle
+            if (type(self) is not OptionalAgentLoopRegistryService or
+                    type(self.mechanical_lifecycle) is not AgentLoopMechanicalLifecycle or
+                    not OptionalAgentLoopRegistryService._stock_registry_catalog_delivery_available(self)):
+                raise ResourceIntegrityFault("selected model presentation compaction requires stock service")
+
         def render_tool_result(action, action_ref):
             if action.tool_error_ref is not None:
                 return self.kernel._exact_object(
@@ -486,6 +560,12 @@ class CompactionExecutionMixin:
             if not isinstance(action.result_metadata, Mapping):
                 raise ResourceIntegrityFault(
                     "compaction history action lacks result metadata")
+            if (selected_delivery and
+                    action.result_metadata.get("kind") == "registry_resource_catalog/v1"):
+                from .registry_catalog_delivery import render_registry_catalog_delivery
+                return render_registry_catalog_delivery(action, _ref_payload(action_ref),
+                    max_bytes=reduction_settings.tool_output_byte_limit,
+                    tool_names=catalog.tool_names, located_inputs=initialization.located_inputs)
             if action.result_metadata.get("kind") == "managed_native_plugin_result/v1":
                 from .managed_output import render_managed_output
                 return render_managed_output(
@@ -493,6 +573,31 @@ class CompactionExecutionMixin:
                     reader_available="read_managed_output" in catalog.tool_names,
                     max_bytes=reduction_settings.tool_output_byte_limit)
             from .compact import prior_tool_result_reference
+            # history_messages resolved the exact settled action against its
+            # immutable turn and ordinal in this loop. The latest recorded
+            # ordinary turn may still need presentation on the next request,
+            # even when a compaction or length interruption is now in progress.
+            # Retain its captured result through the ordinary bounded renderer;
+            # never infer provider delivery from an action or a checkpoint.
+            if action.result_metadata.get("kind") == "workspace_execution/v1":
+                exact_workspace = (
+                    action_ref.entity_type == "agent_action/v2"
+                    and action.loop_id == loop.loop_id
+                    and action.tool_name == "workspace"
+                    and action.state == AgentLoopState.ACTION_APPLIED)
+                latest_sequence = loop.next_turn_sequence - 1
+                if exact_workspace and action.turn_sequence == latest_sequence:
+                    return dict(
+                        action.result_metadata, agent_action_ref=_ref_payload(action_ref))
+                workspace_reader_available = (
+                    exact_workspace and action.turn_sequence < latest_sequence
+                    and "read_action_output" in catalog.tool_names)
+                try:
+                    return prior_tool_result_reference(
+                        action.result_metadata, _ref_payload(action_ref),
+                        workspace_reader_available=workspace_reader_available)
+                except ValueError:
+                    return action.result_metadata
             try:
                 return prior_tool_result_reference(
                     action.result_metadata, _ref_payload(action_ref))
@@ -505,7 +610,10 @@ class CompactionExecutionMixin:
                 context, ref),
             render_tool_result=render_tool_result,
             normal_history_reasoning_replay=(
-                self._normal_history_reasoning_replay(context, loop)))
+                self._normal_history_reasoning_replay(context, loop,
+                    **({"selected_registry_catalog_delivery": True} if selected_delivery else {}),
+                    **({"selected_mcp_semantic_mirror": True} if selected_mirror else {}))),
+            **({"_mcp_semantic_mirror_candidates": mirrors} if selected_mirror else {}))
         if interruption is not None:
             # A length-interrupted request has no ordinary turn record. Carry
             # only its new owner inputs into the existing summary/retained
@@ -515,38 +623,199 @@ class CompactionExecutionMixin:
                 read_resource=lambda ref: self.kernel._read_firing_registered(
                     context, ref))
         history = reduce_tool_messages(
-            history, byte_limit=reduction_settings.tool_output_byte_limit)
+            history, byte_limit=reduction_settings.tool_output_byte_limit,
+            **({"preserve_registry_catalog_deliveries": True} if selected_delivery else {}),
+            **({"preserve_mcp_semantic_mirrors": True} if selected_mirror else {}))
         history = bound_tool_result_groups(
-            history, byte_limit=max(TOOL_BATCH_BYTE_LIMIT, reduction_settings.tool_output_byte_limit))
+            history, byte_limit=max(TOOL_BATCH_BYTE_LIMIT, reduction_settings.tool_output_byte_limit),
+            **({"preserve_mcp_semantic_mirrors": True} if selected_mirror else {}))
+        if mirrors:
+            from .mcp_semantic_mirror import select_history_mirrors
+            history = select_history_mirrors(history, mirrors,
+                reader_available="read_managed_output" in catalog.tool_names,
+                max_bytes=reduction_settings.tool_output_byte_limit,
+                group_byte_limit=max(TOOL_BATCH_BYTE_LIMIT, reduction_settings.tool_output_byte_limit))
         prompt = json.loads(prompt_payload)
         target = self._target(context)
+        reentry_prompt = self._owner_reentry_prompt()
+        from cpn.rpnh.ordinary_user_entry import selected_prompt_messages
+        prompt_messages = selected_prompt_messages(
+            self, execution, initialization, target, catalog,
+            prompt_ref, loop.tool_catalog_ref, prompt["messages"],
+            owner_reentry_prompt=reentry_prompt)
         envelope = materialize_agent_request_envelope(
             model_condition=target.model_condition,
             max_output_tokens=target.max_output_tokens,
             system_content=initialization.payload.decode("utf-8"),
-            prompt_messages=prompt["messages"], history_messages=history,
+            prompt_messages=prompt_messages, history_messages=history,
             tool_descriptors=catalog.tool_descriptors,
             source_prompt_ref=_resource_payload(prompt_ref),
             tool_catalog_ref=_resource_payload(loop.tool_catalog_ref),
             checkpoint_prompt=reduction_settings.checkpoint_prompt,
-            owner_reentry_prompt=self._owner_reentry_prompt())
+            owner_reentry_prompt=reentry_prompt)
         self.core.catalog.validate_schema_ref(
             "runtime/llm_request_envelope/v1", envelope)
         return canonical_json(envelope), prompt_ref, initialization, target
 
+    @staticmethod
+    def _inflight_compaction_recipe_identity(payload):
+        """Preserve exact recipe material, except the stock allowance observations."""
+        value = json.loads(payload)
+        messages = value.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ResourceIntegrityFault("in-flight compaction recipe lacks messages")
+        first = messages[0]
+        if (not isinstance(first, Mapping) or first.get("role") != "system"
+                or not isinstance(first.get("content"), str)):
+            raise ResourceIntegrityFault("in-flight compaction recipe lacks its system initialization")
+        # The existing initializer promises that the same call retains its
+        # request-time accounting snapshot. Only the two explicitly named
+        # stock observations at their known positions can differ. All other
+        # message/body/tool facts remain exact, and configured caps do not
+        # become observations.
+        lines = first["content"].splitlines(keepends=True)
+        if (len(lines) >= 6
+                and lines[0] == "### FRAMEWORK SYSTEM INITIALIZATION\n"
+                and lines[1].startswith("Role: ")
+                and lines[2] == ("Authoritative allowance snapshot at request preparation; "
+                                 "retries of the same call retain this snapshot.\n")):
+            import re
+            role_rule = (
+                r"Current role/segment ordinary-turn allowance: llm_turn_cap=(unbounded|[0-9]+); "
+                r"llm_turns_used=([0-9]+); llm_turns_remaining=(unbounded|[0-9]+)\. "
+                r"Remaining includes the current ordinary turn\."
+                r"( This is the last local ordinary turn in the current role/segment under its current configured cap\.)?\n")
+            task_rule = (
+                r"Task ordinary-call allowance: task_call_cap=(unbounded|[0-9]+); "
+                r"task_calls_used=([0-9]+); task_calls_remaining=(unbounded|[0-9]+)\. "
+                r"Usage follows native task accounting; it is not a count of all registered requests or billing\.\n")
+            role = re.fullmatch(role_rule, lines[3])
+            task = re.fullmatch(task_rule, lines[4])
+            if role is None or task is None:
+                raise ResourceIntegrityFault("in-flight compaction allowance snapshot has invalid structure")
+            for match in (role, task):
+                cap, used, remaining = match.group(1, 2, 3)
+                if ((cap == "unbounded" and remaining != "unbounded")
+                        or (cap != "unbounded" and
+                            (remaining == "unbounded" or int(used) > int(cap)
+                             or int(cap) - int(used) != int(remaining)))):
+                    raise ResourceIntegrityFault("in-flight compaction allowance observation is inconsistent")
+            if bool(role.group(4)) != (role.group(3) == "1"):
+                raise ResourceIntegrityFault("in-flight compaction role allowance marker is inconsistent")
+            first["content"] = "".join((
+                *lines[:3], "Role allowance configured cap: " + role.group(1) + "\n",
+                "Task allowance configured cap: " + task.group(1) + "\n",
+                *lines[5:]))
+        return value
+
+    def _require_inflight_compaction_configuration(
+            self, *, current, initial_key, trigger_reason, reduction_settings,
+            pressure_policy, chain, pending, context, target, target_ref,
+            prompt_ref, covered, registered, prior_attempt, envelope):
+        # The existing deterministic lifecycle ID names a command key. The
+        # stock command suffix already identifies the trigger; never reuse
+        # a pressure command under a different reason.
+        if initial_key.endswith(":context-pressure:prepare") or (
+                chain and initial_key.endswith(
+                    f":context-pressure:after-response-length:source-overlay:"
+                    f"{chain[-1].compaction_ref.version_id}:prepare")):
+            recorded_trigger = "context_pressure"
+        elif initial_key.endswith(":response-length:prepare"):
+            recorded_trigger = "response_length"
+        elif any(initial_key.endswith(
+                f":{role}-segment:{current.next_turn_sequence}:compaction:prepare")
+                for role in ("actor", "critic", "finalization_reviewer")):
+            recorded_trigger = "turn_cap"
+        else:
+            # A legacy/custom key with no exact trigger identity cannot
+            # establish safe equivalence merely from an unchanged attempt.
+            raise ResourceIntegrityFault("in-flight compaction original trigger is unavailable")
+        if (recorded_trigger != trigger_reason
+                or (recorded_trigger == "response_length") != pending
+                or (recorded_trigger == "turn_cap" and
+                    (current.llm_turn_budget is None
+                     or current.llm_turns_used < current.llm_turn_budget))):
+            raise ResourceIntegrityFault("in-flight compaction trigger differs from its original command")
+
+        if (registered.get("llm_input_target_ref") != _resource_payload(target_ref)
+                or registered.get("semantic_prompt_resource_ref") != _resource_payload(prompt_ref)
+                or registered.get("tool_catalog_ref") != _resource_payload(current.tool_catalog_ref)
+                or registered.get("prior_turn_refs") != [_ref_payload(ref) for ref in covered]
+                or registered.get("model_condition") != current.model_condition
+                or registered.get("max_response_bytes") != target.max_response_bytes
+                or prior_attempt.model_condition != target.model_condition
+                or prior_attempt.max_response_bytes != target.max_response_bytes
+                or (trigger_reason == "context_pressure" and
+                    (pressure_policy is None
+                     or pressure_policy.context_window_tokens != target.context_window_tokens
+                     or pressure_policy.reserved_output_tokens != target.max_output_tokens))
+                or (trigger_reason != "context_pressure" and pressure_policy is not None)):
+            raise ResourceIntegrityFault("in-flight compaction differs from its exact registered target or source")
+
+        old = self._inflight_compaction_recipe_identity(prior_attempt.canonical_request_bytes)
+        new = self._inflight_compaction_recipe_identity(envelope)
+        # Compare exact canonical JSON after allowance normalization: Python
+        # containers otherwise treat distinct JSON booleans and numbers as equal.
+        if (canonical_json(old) != canonical_json(new)
+                or old["messages"][-1] != {"role": "system",
+                    "content": reduction_settings.checkpoint_prompt}
+                or old.get("source_prompt_ref") != _resource_payload(prompt_ref)
+                or old.get("tool_catalog_ref") != _resource_payload(current.tool_catalog_ref)
+                or old.get("model_condition") != target.model_condition
+                or old.get("max_output_tokens") != target.max_output_tokens):
+            raise ResourceIntegrityFault("in-flight compaction recipe differs from the immutable registered request")
+
+        # Non-message reduction controls are the existing stock backend
+        # runtime and exact registered input target, not a new persisted
+        # config. Use the original stock bridge defaults/derivation.
+        from cpn.rpnh.runtime_policy import runtime_policy_from_document
+        _backend_ref, _, backend_payload = self._static(context, "optional_agent_backend")
+        backend = json.loads(backend_payload)
+        selection = backend.get("selection")
+        if not isinstance(selection, Mapping):
+            raise ResourceIntegrityFault("in-flight compaction registered backend policy is unavailable")
+        runtime = runtime_policy_from_document(selection.get("runtime"),
+            allow_registered_input_history=True, allow_registry_catalog_delivery=True,
+            allow_mcp_semantic_mirror=True, allow_delegated_leaf_capability=True)
+        retained = target.context_compaction_retained_tokens
+        if retained is None:
+            default_retained = ContextReductionSettings().retained_history_token_limit
+            retained = (min(default_retained, max(1, target.context_window_tokens // 4))
+                        if target.context_window_tokens is not None else default_retained)
+        if (reduction_settings.tool_output_byte_limit != runtime.context_tool_output_byte_limit
+                or reduction_settings.retained_history_token_limit != retained
+                or reduction_settings.registered_input_history_mode is not None
+                or reduction_settings.registry_catalog_delivery_mode != runtime.context_registry_catalog_delivery_mode
+                or reduction_settings.mcp_semantic_mirror_mode != runtime.context_mcp_semantic_mirror_mode
+                or (pressure_policy is not None and
+                    pressure_policy.trigger_ratio != runtime.context_pressure_trigger_ratio)):
+            raise ResourceIntegrityFault("in-flight compaction differs from its registered reduction policy")
+
     def prepare_agent_context_compaction_v1(self, execution, loop, catalog, *, trigger_reason, force,
             reduction_settings, pressure_policy, compaction_id, idempotency_key):
-        execution = self._execution(execution)
+        execution = self._execution(execution, loop)
         if (trigger_reason not in {
                 "context_pressure", "response_length", "turn_cap"}
                 or not isinstance(force, bool)
                 or force != (trigger_reason in {"response_length", "turn_cap"})
-                or compaction_id is not None
-                and not isinstance(compaction_id, str)):
+                or (compaction_id is not None
+                    and not isinstance(compaction_id, str))
+                or not isinstance(reduction_settings, ContextReductionSettings)
+                or (trigger_reason == "context_pressure"
+                    and not isinstance(pressure_policy, ContextPressurePolicy))):
             raise ResourceIntegrityFault(
                 "optional compaction preparation arguments are invalid")
-        lifecycle_id = compaction_id or str(_stable_id(
-            "agent_context_compaction", loop.loop_id, idempotency_key))
+        initial_key = idempotency_key
+        if compaction_id is not None:
+            prefix, separator, attempt_suffix = idempotency_key.rpartition(":reprepare:")
+            if separator and attempt_suffix:
+                initial_key = prefix + ":prepare"
+        exact_id = str(_stable_id(
+            "agent_context_compaction", loop.loop_id, initial_key))
+        if compaction_id is not None and compaction_id != exact_id:
+            raise ResourceIntegrityFault(
+                "compaction continuation crossed its original command identity")
+        lifecycle_id = compaction_id or exact_id
         compaction_ref = self._compaction_ref(lifecycle_id)
         existing = self.core.event_store.object_row(compaction_ref.version_id)
         if existing is not None:
@@ -560,22 +829,63 @@ class CompactionExecutionMixin:
                     "completed compaction replay differs from its request")
             waiting = self.mechanical_lifecycle.hydrate_loop(
                 _version_from_payload(document["agent_loop_ref"]))
+            if waiting != loop or waiting.state != AgentLoopState.WAITING_FOR_LLM:
+                raise StaleAuthorityHead(
+                    "completed compaction result is not the current waiting head")
+            chain = self.mechanical_lifecycle.context_overlay_chain(loop)
+            if not chain or chain[-1].compaction_ref != compaction_ref:
+                raise ResourceIntegrityFault(
+                    "completed compaction is not the exact current overlay")
+            # A completed object's invocation and recipe must still name its
+            # own prior COMPACTING source, never a borrowed current command.
+            inv = self.mechanical_lifecycle.exact_object_document(
+                chain[-1].llm_invocation_ref, expected_type="llm_invocation_spec/v1")
+            source = self.mechanical_lifecycle.hydrate_loop(
+                _version_from_payload(inv["agent_loop_ref"]))
+            begin_key = f"optional-context-compaction:{lifecycle_id}:begin"
+            if (source.loop_id != loop.loop_id
+                    or source.revision + 1 != loop.revision
+                    or source.state != AgentLoopState.COMPACTING
+                    or source.loop_version_id != str(_stable_id(
+                        "agent_loop_version", source.loop_id, source.revision, begin_key))
+                    or inv.get("turn_sequence") != loop.next_turn_sequence
+                    or inv.get("operation_binding_ref") != _ref_payload(loop.operation_binding_ref)):
+                raise ResourceIntegrityFault(
+                    "completed compaction differs from its recorded source")
+            context = self._context(loop)
+            recipe = json.loads(self.kernel._read_firing_registered(
+                context, _resource_from_payload(inv["request_resource_ref"])))
+            target = self._target(context)
+            if (not recipe.get("messages")
+                    or recipe["messages"][-1] != {"role": "system",
+                        "content": reduction_settings.checkpoint_prompt}
+                    or recipe.get("source_prompt_ref") != inv["semantic_prompt_resource_ref"]
+                    or recipe.get("tool_catalog_ref") != _resource_payload(loop.tool_catalog_ref)
+                    or recipe.get("model") != loop.model_condition
+                    or recipe.get("max_tokens") != target.max_output_tokens
+                    or (trigger_reason == "context_pressure" and
+                        (pressure_policy is None or
+                         target.context_window_tokens != pressure_policy.context_window_tokens
+                         or target.max_output_tokens != pressure_policy.reserved_output_tokens))):
+                raise ResourceIntegrityFault("completed compaction recipe differs from the current command")
+            if ":after-response-length:source-overlay:" in initial_key:
+                if (len(chain) < 2 or not initial_key.endswith(
+                        f":after-response-length:source-overlay:{chain[-2].compaction_ref.version_id}:prepare")):
+                    raise ResourceIntegrityFault("completed pressure source differs from its recorded predecessor")
             return CompletedAgentContextCompaction(waiting, compaction_ref)
 
-        current = self.mechanical_lifecycle.latest_loop(loop.loop_id)
-        if (current is None or current.invocation_ref != loop.invocation_ref
-                or execution.operation.canonical.context
-                != self._context(current)):
-            raise ResourceIntegrityFault(
-                "optional compaction crossed its exact execution")
-        if current.state == AgentLoopState.WAITING_FOR_LLM:
-            current = self.mechanical_lifecycle.begin_context_compaction(
-                current,
-                idempotency_key=(
-                    f"optional-context-compaction:{lifecycle_id}:begin"))
-        elif current.state != AgentLoopState.COMPACTING:
+        current = loop
+        begin_key = f"optional-context-compaction:{lifecycle_id}:begin"
+        if current.state not in {AgentLoopState.WAITING_FOR_LLM, AgentLoopState.COMPACTING}:
             raise StaleAuthorityHead(
                 "optional compaction requires a waiting or compacting loop")
+        if current.state == AgentLoopState.COMPACTING:
+            if (current.loop_version_id != str(_stable_id(
+                    "agent_loop_version", current.loop_id, current.revision, begin_key))):
+                raise StaleAuthorityHead(
+                    "in-flight compaction requires its exact lifecycle command")
+        elif compaction_id is not None:
+            raise StaleAuthorityHead("fresh compaction cannot borrow an in-flight identity")
 
         covered = self.mechanical_lifecycle.prior_turn_refs(current)
         if trigger_reason in {"context_pressure", "turn_cap"} and not covered:
@@ -585,11 +895,41 @@ class CompactionExecutionMixin:
             current, sequence=current.next_turn_sequence,
             read_response=lambda ref: self.kernel._read_firing_registered(
                 self._context(current), ref))
-        if ((trigger_reason == "response_length")
-                != isinstance(interruption, AgentLengthInterruptionRecord)):
+        chain = self.mechanical_lifecycle.context_overlay_chain(current) if interruption is not None else ()
+        consumed = self.mechanical_lifecycle.consumed_length_overlay(
+            current, interruption, chain=chain)
+        pending = interruption is not None and consumed is None
+        if (trigger_reason == "response_length") != pending:
             raise ResourceIntegrityFault(
-                "response-length compaction requires its exact interruption")
+                "response-length compaction requires its exact pending interruption")
+        if trigger_reason == "context_pressure" and consumed is not None:
+            suffix = f":after-response-length:source-overlay:{chain[-1].compaction_ref.version_id}"
+            if not initial_key.endswith(suffix + ":prepare"):
+                raise ResourceIntegrityFault(
+                    "post-length pressure must name its exact input overlay")
+            if (chain[-1].trigger_reason == "context_pressure"
+                    and current.state == AgentLoopState.WAITING_FOR_LLM):
+                doc = self.mechanical_lifecycle.exact_object_document(
+                    chain[-1].compaction_ref, expected_type="agent_context_compaction/v3")
+                if doc["agent_loop_ref"] == _ref_payload(self.mechanical_lifecycle.loop_ref(current)):
+                    raise ResourceIntegrityFault("pressure cannot consume its own unchanged output cut")
+                context = self._context(current)
+                initialization = self.prepare_agent_system_initialization_v1(execution,current,catalog)
+                prompt_ref, _, _ = self._static(context, "optional_agent_prompt")
+                binding, _, _ = self._declared(context)
+                target_ref = _resource_from_payload(binding["llm_input_target_ref"])
+                if self._pressure_source_recipe_if_unchanged(
+                        current, chain[-1], prompt_ref=prompt_ref, target_ref=target_ref,
+                        located_inputs=initialization.located_inputs) is not None:
+                    raise ResourceIntegrityFault("pressure bookkeeping alone cannot create new registered inputs")
+        if current.state == AgentLoopState.WAITING_FOR_LLM:
+            if self.mechanical_lifecycle.current_normal_provider_registered(current):
+                raise StaleAuthorityHead(
+                    "compaction cannot replace a registered normal provider request")
+            current = self.mechanical_lifecycle.begin_context_compaction(
+                current, idempotency_key=begin_key)
 
+        interruption = interruption if pending else None
         envelope, prompt_ref, initialization, target = (
             self._compaction_envelope(
                 execution, current, catalog, reduction_settings,
@@ -608,6 +948,21 @@ class CompactionExecutionMixin:
             invocation_ref, current)
         if existing_attempts:
             prior_attempt = existing_attempts[-1]
+            registered = self.mechanical_lifecycle.exact_object_document(
+                invocation_ref, expected_type="llm_invocation_spec/v1")
+            if (registered.get("agent_loop_ref") != _ref_payload(
+                    self.mechanical_lifecycle.loop_ref(current))
+                    or registered.get("turn_sequence") != current.next_turn_sequence
+                    or registered.get("operation_binding_ref") != _ref_payload(
+                        current.operation_binding_ref)
+                    or registered.get("invocation_kind") != "context_compaction"):
+                raise ResourceIntegrityFault("in-flight compaction belongs to another exact cut")
+            self._require_inflight_compaction_configuration(
+                current=current, initial_key=initial_key, trigger_reason=trigger_reason,
+                reduction_settings=reduction_settings, pressure_policy=pressure_policy,
+                chain=chain, pending=pending, context=context, target=target,
+                target_ref=target_ref, prompt_ref=prompt_ref, covered=covered,
+                registered=registered, prior_attempt=prior_attempt, envelope=envelope)
             envelope = prior_attempt.canonical_request_bytes
             terminals = tuple(
                 event for event in
@@ -619,7 +974,14 @@ class CompactionExecutionMixin:
                     "llm_invocation_owner_interrupted/v1",
                     "llm_invocation_succeeded/v1"})
             if not terminals:
-                self.provider_attempt_for_agent_llm_v1(prior_attempt)
+                provider = self.provider_attempt_for_agent_llm_v1(prior_attempt)
+                submitted = self.core.event_store.list_events_by_aggregate(
+                    str(provider.attempt_id),
+                    event_types=("provider_attempt_dispatch_started/v2",
+                                 "provider_attempt_submission_permitted/v2"))
+                if submitted:
+                    raise StaleAuthorityHead(
+                        "in-flight compaction dispatch already observed; reconcile its exact provider receipt")
                 return PreparedAgentContextCompaction(
                     prior_attempt, current, lifecycle_id, trigger_reason,
                     force, reduction_settings, pressure_policy, covered,
@@ -917,7 +1279,9 @@ class CompactionExecutionMixin:
                 retained_history_token_limit=(
                     prepared.reduction_settings.retained_history_token_limit),
                 fact_capsule=capsule, pending_tool_call_ids=pending_ids,
-                tool_output_byte_limit=prepared.reduction_settings.tool_output_byte_limit)
+                tool_output_byte_limit=prepared.reduction_settings.tool_output_byte_limit,
+                **({"preserve_mcp_semantic_mirrors": True}
+                   if prepared.reduction_settings.mcp_semantic_mirror_mode is not None else {}))
             document = {
                 "agent_context_compaction_id": prepared.compaction_id,
                 "agent_context_compaction_version_id": str(
@@ -1064,10 +1428,22 @@ def compact_agent_context_v1(
             or not idempotency_key):
         raise AgentLoopProtocolError(
             "context compaction bridge arguments are invalid")
-    prepared_target = self._registry.prepare_agent_turn_context_v1(
-        execution, loop, catalog,
-        tool_output_byte_limit=(
-            self._reduction_settings.tool_output_byte_limit)).target
+    selected_delivery = getattr(self, "_selected_registry_catalog_delivery_preparer", None)
+    selected_mirror = getattr(self, "_selected_mcp_semantic_mirror_preparer", None)
+    if selected_mirror is not None:
+        prepared_target = selected_mirror(execution, loop, catalog,
+            tool_output_byte_limit=self._reduction_settings.tool_output_byte_limit,
+            reference_older_registered_inputs=(self._reduction_settings.registered_input_history_mode is not None),
+            complete_registry_catalog_delivery=(self._reduction_settings.registry_catalog_delivery_mode is not None)).target
+    elif selected_delivery is not None:
+        prepared_target = selected_delivery(execution, loop, catalog,
+            tool_output_byte_limit=self._reduction_settings.tool_output_byte_limit,
+            reference_older_registered_inputs=(self._reduction_settings.registered_input_history_mode is not None)).target
+    else:
+        prepared_target = self._registry.prepare_agent_turn_context_v1(
+            execution, loop, catalog,
+            tool_output_byte_limit=(
+                self._reduction_settings.tool_output_byte_limit)).target
     loop_context_window = prepared_target.context_window_tokens
     pressure_policy = (
         ContextPressurePolicy(
@@ -1090,7 +1466,9 @@ def compact_agent_context_v1(
         checkpoint_prompt=self._reduction_settings.checkpoint_prompt,
         tool_output_byte_limit=(
             self._reduction_settings.tool_output_byte_limit),
-        retained_history_token_limit=retained_tokens)
+        retained_history_token_limit=retained_tokens,
+        registry_catalog_delivery_mode=self._reduction_settings.registry_catalog_delivery_mode,
+        mcp_semantic_mirror_mode=self._reduction_settings.mcp_semantic_mirror_mode)
     lifecycle_id: str | None = None
     failed_attempt: LLMCallAttempt | None = None
     current_loop = loop
@@ -1137,6 +1515,13 @@ def compact_agent_context_v1(
         try:
             response_bytes = self._input_port.request_once(attempt)
         except LLMInputPortFailure as caught:
+            if isinstance(caught, _RegisteredOptionalPreReturnProtocolFailure):
+                # Preserve the actual prepared COMPACTING snapshot. This
+                # adapter explicitly rejected before raw return, not the old
+                # after-registered-raw compaction retry case.
+                raise _block_selected_adapter_pre_return(
+                    self._registry, execution, current_loop, attempt, caught,
+                    boundary="llm_adapter_pre_return_compaction") from caught
             failure = caught
             response_bytes = None
         disposition = (

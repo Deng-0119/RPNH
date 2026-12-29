@@ -143,6 +143,18 @@ class UserCollaborationHost:
         return mint_action(self._core.event_store, session, owner_command, None,
                            creation=creation)
 
+    def protected_pending_withdrawal_action(self, session, *, command_id, params):
+        """Seal only an explicit original Owner pending-withdrawal selection."""
+        from ..registry._event_store.protected_pending_withdrawal import (
+            ACTION, validate_params, validate_command, authorize, creation)
+        self._session(session)
+        validate_params(params)
+        validate_command(command_id, session.actor)
+        with self._core.event_store.connect() as db:
+            authorize(self._core.event_store, db, self._core.task_id, session, params)
+        return mint_action(self._core.event_store, session, ACTION,
+            _version_from_payload(params["old"]["decision_ref"]), creation=creation(command_id, params))
+
     def resume_session(self, session_ref, *, origin_core, principal_ref):
         data = self._origin(origin_core, principal_ref)
         if self._get(session_ref)['data'] != data or session_ref.entity_type != SESSION:

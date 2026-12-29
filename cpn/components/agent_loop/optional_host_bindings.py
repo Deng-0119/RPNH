@@ -33,7 +33,59 @@ from cpn.plugins.api import json_copy
 from .managed_identity import managed_identity_fields
 
 
-def _declared_agent_prompt(operation, target: LLMInputTarget) -> dict:
+# New fresh graph presentation only: the actual registered optional tool
+# implementation and schema stay unchanged. Its selected catalog and prompt
+# are separate immutable private-system materials of the fresh run.
+_GRAPH_WRITE_DESCRIPTION = (
+    " For team.output__* graph ports, path is a logical destination "
+    "(e.g. outputs/report.md), not a materialized outputs/ports/... "
+    "address or Located path. RPNH adds the port prefix; reuse the same "
+    "logical path for a revision."
+)
+
+
+def _fresh_graph_write_path_material(operation, *, enabled: bool) -> tuple[str, str]:
+    """Describe the existing path mapping, without supplying any read/write authority."""
+    declaration = operation.declaration
+    if (not enabled or "write_file" not in declaration.tools
+            or declaration.config.get("firing_content_contract") is not None
+            or not declaration.config.get("semantic_node_id")):
+        return "", ""
+    ports = tuple(sorted({product.port
+                          for outcome in declaration.outcomes
+                          if outcome.name != "interrupted"
+                          for product in outcome.products
+                          if product.port.startswith("team.output__")}))
+    if not ports:
+        return "", ""
+    prefixes = "; ".join(
+        port + " -> outputs/ports/" + port.removeprefix("team.") + "/"
+        for port in ports)
+    role = (
+        "Intermediate graph write addresses: " + prefixes + ". "
+        "Pass a logical destination (e.g. outputs/guide/note.txt); RPNH adds "
+        "the selected port prefix. For revision preserve the original logical "
+        "path; if only that same output's authorized canonical relative_path "
+        "or source_relative_path is known, remove its one exact listed prefix, "
+        "prepend outputs/, and preserve the full remaining suffix (even "
+        "intentional nested folders). Do not reuse another port's address or "
+        "change historical addresses. Located sandbox_path is for reading; "
+        "source_resource_ref selects source, not destination. Other ports "
+        "keep ordinary root-relative paths."
+    )
+    return _GRAPH_WRITE_DESCRIPTION, role
+
+
+def _selected_optional_tool_descriptor(tool_name, contracts, *, graph_write_description=""):
+    description = contracts["description"]
+    if tool_name == "write_file" and graph_write_description:
+        description += graph_write_description
+    return {"name": tool_name, "description": description,
+            "arguments": contracts["arguments"]}
+
+
+def _declared_agent_prompt(operation, target: LLMInputTarget, *,
+                           graph_write_role: str = "") -> dict:
     """Project the exact operation responsibility into its model prompt."""
     instruction = operation.declaration.config.get("node_synopsis")
     if (instruction is not None
@@ -85,6 +137,8 @@ def _declared_agent_prompt(operation, target: LLMInputTarget) -> dict:
             "After all products are registered, call complete_interaction "
             "as the final tool call."),
     })
+    if graph_write_role:
+        messages[-1]["content"] += " " + graph_write_role
     messages.append({
         "role": "user",
         "content": (
@@ -105,7 +159,8 @@ def make_optional_agent_host_bindings(llm_input_target: LLMInputTarget, *,
         workspace_policy: WorkspacePolicy | None = None,
         managed_catalogs: Mapping | None = None,
         managed_tool_policy: Mapping | None = None,
-        tool_program_policy: Mapping | None = None):
+        tool_program_policy: Mapping | None = None,
+        _fresh_stock_graph_write_paths: bool = False):
     """Return the public ``start_run(host_execution_bindings=...)`` factory.
 
     The owner must pass the same exact model condition to start_run and this
@@ -114,6 +169,8 @@ def make_optional_agent_host_bindings(llm_input_target: LLMInputTarget, *,
     The equation workspace starts empty, with one shared fresh genesis and one
     lineage template/write intent per declared LLM transition.
     """
+    if type(_fresh_stock_graph_write_paths) is not bool:
+        raise TypeError("fresh stock graph presentation selection must be boolean")
     if not isinstance(llm_input_target, LLMInputTarget):
         raise TypeError("optional agent HOST startup requires an exact LLMInputTarget")
     workspace_policy = workspace_policy or WorkspacePolicy()
@@ -402,14 +459,16 @@ def make_optional_agent_host_bindings(llm_input_target: LLMInputTarget, *,
                 declaration.registration_key: declaration
                 for declaration in managed.tools
             } if managed is not None else {})
+            graph_write_description, graph_write_role = _fresh_graph_write_path_material(
+                operation, enabled=_fresh_stock_graph_write_paths and not inherited_workspace)
             tools = []
             for tool_name in operation.declaration.tools:
                 declared = compiled.registrations["tool"][tool_name]
                 contracts = declared["contracts"]
                 if contracts.get("binding_protocol") == "optional_agent_tool/v1":
-                    tools.append({"name": tool_name,
-                                  "description": contracts["description"],
-                                  "arguments": contracts["arguments"]})
+                    tools.append(_selected_optional_tool_descriptor(
+                        tool_name, contracts,
+                        graph_write_description=graph_write_description))
                     continue
                 declaration = managed_by_key.get(tool_name)
                 if (declaration is None
@@ -471,7 +530,8 @@ def make_optional_agent_host_bindings(llm_input_target: LLMInputTarget, *,
                     }, "optional_agent_managed_tool_bindings")
             prompt = static(
                 f"prompt:{name}",
-                _declared_agent_prompt(operation, selected_target),
+                _declared_agent_prompt(operation, selected_target,
+                                       graph_write_role=graph_write_role),
                 "optional_agent_prompt")
             agent = publish("agent/v1", "agent", "agent_version", lambda ref: {
                 "agent_id": str(ref.entity_id), "agent_version_id": str(ref.version_id),

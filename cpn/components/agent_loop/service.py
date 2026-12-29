@@ -20,6 +20,8 @@ from cpn.rpnh.llm_contracts import (
     LLMInputPort,
     LLMInputPortFailure,
     LLMInputPortInterrupted,
+    _RegisteredOptionalPreReturnProtocolFailure,
+    _OPTIONAL_PRE_RETURN_PROTOCOL_CODES, _OPTIONAL_PRE_RETURN_PHASES,
     LLMInputTarget,
 )
 from cpn.rpnh.response_protocol import (
@@ -396,6 +398,9 @@ class PreparedAgentTurnContext:
     delivery_prepared: object | None = field(
         default=None, compare=False, repr=False)
 
+    context_pressure_source_overlay_ref: VersionRef | None = field(
+        default=None, compare=False, repr=False)
+
     def __post_init__(self) -> None:
         if (not isinstance(self.loop, AgentLoopSnapshot)
                 or self.loop.state != AgentLoopState.WAITING_FOR_LLM
@@ -428,7 +433,11 @@ class PreparedAgentTurnContext:
                 or not isinstance(self.prior_turn_messages_payload, bytes)
                 or not isinstance(self.prior_turn_closure_payload, bytes)
                 or self.forced_compaction_reason not in {
-                    None, "response_length"}):
+                    None, "response_length"}
+                or (self.context_pressure_source_overlay_ref is not None
+                    and (not isinstance(self.context_pressure_source_overlay_ref, VersionRef)
+                         or self.context_pressure_source_overlay_ref.entity_type
+                         != "agent_context_compaction/v3"))):
             raise TypeError("prepared agent turn context is invalid")
 
 
@@ -558,6 +567,38 @@ class _LLMExecutionBlock(BaseException):
         super().__init__("LLM execution blocked")
 
 
+class _AdapterPreReturnExecutionBlock(_LLMExecutionBlock):
+    """Carry the actual current snapshot of this pre-return blocked attempt."""
+
+
+def _block_selected_adapter_pre_return(registry, execution, loop, attempt,
+                                       failure, *, boundary):
+    """Use the original exact block, not a synthetic provider or neutral closure."""
+    if (not isinstance(failure, _RegisteredOptionalPreReturnProtocolFailure)
+            or failure.attempt_ref != attempt.attempt_ref
+            or failure.invocation_ref != attempt.invocation_ref
+            or failure.execution_lease_ref != execution.operation_execution_lease_ref
+            or boundary not in _OPTIONAL_PRE_RETURN_PHASES
+            or failure.disposition != "protocol_rejected"
+            or failure.submission_state != "response_observed"
+            or failure.failure_code not in _OPTIONAL_PRE_RETURN_PROTOCOL_CODES):
+        raise AgentLoopProtocolError("selected adapter failure crossed its prepared attempt") from failure
+    try:
+        authority = registry.register_operation_execution_block(
+            execution, block_kind="llm_repair",
+            operation_or_tool_identity=str(loop.operation_binding_ref.entity_id),
+            error_code=failure.failure_code, error_message=None,
+            boundary=boundary, consecutive_count=attempt.attempt_ordinal + 1,
+            exact_error_ref=attempt.attempt_ref, retry_not_before_utc=None)
+    except Exception as secondary:
+        # A real refusal/integrity fault is not a valid block. Retain the first
+        # typed observation as the explicit cause; do not manufacture closure.
+        secondary.add_note("original selected adapter pre-return primary: "
+                           + failure.failure_code)
+        raise secondary from failure
+    return _AdapterPreReturnExecutionBlock(authority, loop)
+
+
 from . import ports as _ports
 from .ports import AgentLoopLLMPort, AgentLoopRegistryPort
 
@@ -598,7 +639,10 @@ class RegistryAgentLoopLLMPort:
 
     __slots__ = (
         "_registry", "_input_port", "_timing_origin_ns",
-        "_reduction_settings", "_context_pressure_trigger_ratio")
+        "_reduction_settings", "_context_pressure_trigger_ratio",
+        "_selected_registered_input_history_preparer",
+        "_selected_registry_catalog_delivery_preparer",
+        "_selected_mcp_semantic_mirror_preparer")
 
     def __init__(
             self, registry: AgentLoopRegistryPort,
@@ -624,6 +668,82 @@ class RegistryAgentLoopLLMPort:
         self._input_port = input_port
         self._reduction_settings = (
             reduction_settings or ContextReductionSettings())
+        self._selected_registered_input_history_preparer = None
+        self._selected_registry_catalog_delivery_preparer = None
+        self._selected_mcp_semantic_mirror_preparer = None
+        if self._reduction_settings.registered_input_history_mode is not None:
+            # Dedicated opt-in only on the original current stock gateway.
+            # The legacy protocol and unknown custom/subclass methods never
+            # receive a new keyword or silently claim this representation.
+            from cpn.rpnh.control_server import RegistryGateway
+            from .optional_execution import OptionalAgentLoopRegistryService
+            from .context import ContextExecutionMixin
+            from .mechanical_lifecycle import AgentLoopMechanicalLifecycle
+            name = "prepare_selected_registered_input_history_context_v1"
+            method = registry._methods.get(name) if type(registry) is RegistryGateway else None
+            service = getattr(method, "__self__", None)
+            if (type(self) is not RegistryAgentLoopLLMPort
+                    or type(service) is not OptionalAgentLoopRegistryService
+                    or getattr(method, "__func__", None) is not
+                        ContextExecutionMixin.prepare_selected_registered_input_history_context_v1
+                    or type(service.mechanical_lifecycle) is not AgentLoopMechanicalLifecycle):
+                raise AgentLoopProtocolError("selected registered input history is unsupported by this Registry port")
+            self._selected_registered_input_history_preparer = getattr(registry, name)
+        if self._reduction_settings.registry_catalog_delivery_mode is not None:
+            from cpn.components.default_agent_executor import _agent_context_policy
+            from cpn.rpnh.control_server import RegistryGateway
+            from .optional_execution import OptionalAgentLoopRegistryService
+            from .context import ContextExecutionMixin
+            from .compaction import CompactionExecutionMixin
+            from .mechanical_lifecycle import AgentLoopMechanicalLifecycle
+            selected, _ratio = _agent_context_policy(input_port)
+            name = "prepare_selected_registry_catalog_delivery_context_v1"
+            method = registry._methods.get(name) if type(registry) is RegistryGateway else None
+            service = getattr(method, "__self__", None)
+            compact = registry._methods.get("prepare_agent_context_compaction_v1") if type(registry) is RegistryGateway else None
+            factory = registry._stock_material_preparation_callbacks if type(registry) is RegistryGateway else None
+            original = factory.get("prepare_agent_turn_context_v1") if isinstance(factory, dict) else None
+            if (type(self) is not RegistryAgentLoopLLMPort
+                    or selected.registry_catalog_delivery_mode != self._reduction_settings.registry_catalog_delivery_mode
+                    or selected.registered_input_history_mode != self._reduction_settings.registered_input_history_mode
+                    or selected.tool_output_byte_limit != self._reduction_settings.tool_output_byte_limit
+                    or type(service) is not OptionalAgentLoopRegistryService
+                    or getattr(method, "__func__", None) is not ContextExecutionMixin.prepare_selected_registry_catalog_delivery_context_v1
+                    or getattr(compact, "__self__", None) is not service
+                    or getattr(compact, "__func__", None) is not CompactionExecutionMixin.prepare_agent_context_compaction_v1
+                    or original is None or original[0] is not registry._methods.get("prepare_agent_turn_context_v1")
+                    or getattr(original[0], "__self__", None) is not service
+                    or type(service.mechanical_lifecycle) is not AgentLoopMechanicalLifecycle):
+                raise AgentLoopProtocolError("selected registry catalog delivery is unsupported by this Registry port")
+            self._selected_registry_catalog_delivery_preparer = getattr(registry, name)
+        if self._reduction_settings.mcp_semantic_mirror_mode is not None:
+            from cpn.components.default_agent_executor import _agent_context_policy
+            from cpn.rpnh.control_server import RegistryGateway
+            from .optional_execution import OptionalAgentLoopRegistryService
+            from .context import ContextExecutionMixin
+            from .compaction import CompactionExecutionMixin
+            from .mechanical_lifecycle import AgentLoopMechanicalLifecycle
+            selected, _ratio = _agent_context_policy(input_port)
+            name = "prepare_selected_mcp_semantic_mirror_context_v1"
+            method = registry._methods.get(name) if type(registry) is RegistryGateway else None
+            service = getattr(method, "__self__", None)
+            compact = registry._methods.get("prepare_agent_context_compaction_v1") if type(registry) is RegistryGateway else None
+            factory = registry._stock_material_preparation_callbacks if type(registry) is RegistryGateway else None
+            original = factory.get("prepare_agent_turn_context_v1") if isinstance(factory, dict) else None
+            if (type(self) is not RegistryAgentLoopLLMPort
+                    or selected.mcp_semantic_mirror_mode != self._reduction_settings.mcp_semantic_mirror_mode
+                    or selected.registry_catalog_delivery_mode != self._reduction_settings.registry_catalog_delivery_mode
+                    or selected.registered_input_history_mode != self._reduction_settings.registered_input_history_mode
+                    or selected.tool_output_byte_limit != self._reduction_settings.tool_output_byte_limit
+                    or type(service) is not OptionalAgentLoopRegistryService
+                    or getattr(method, "__func__", None) is not ContextExecutionMixin.prepare_selected_mcp_semantic_mirror_context_v1
+                    or getattr(compact, "__self__", None) is not service
+                    or getattr(compact, "__func__", None) is not CompactionExecutionMixin.prepare_agent_context_compaction_v1
+                    or original is None or original[0] is not registry._methods.get("prepare_agent_turn_context_v1")
+                    or getattr(original[0], "__self__", None) is not service
+                    or type(service.mechanical_lifecycle) is not AgentLoopMechanicalLifecycle):
+                raise AgentLoopProtocolError("selected MCP semantic mirror is unsupported by this Registry port")
+            self._selected_mcp_semantic_mirror_preparer = getattr(registry, name)
         self._context_pressure_trigger_ratio = float(
             context_pressure_trigger_ratio)
         self._timing_origin_ns = (
@@ -888,12 +1008,14 @@ class AgentLoopService:
                         self._require_snapshot(
                             waiting, state=AgentLoopState.WAITING_FOR_LLM)
                     except _LLMExecutionBlock as blocked:
+                        blocked_loop = (blocked.loop if
+                            isinstance(blocked, _AdapterPreReturnExecutionBlock) else waiting)
                         return AgentLoopExecutionBlock(
-                            loop=waiting,
+                            loop=blocked_loop,
                             block_authority=blocked.authority,
                             timing_observation=(
                                 self._operation_timing_observation(
-                                    execution, waiting.loop_id)))
+                                    execution, blocked_loop.loop_id)))
                     except LLMInputPortInterrupted:
                         if not self._interruption_requested(execution):
                             raise AgentLoopProtocolError(
@@ -953,11 +1075,13 @@ class AgentLoopService:
                         f"{waiting.next_turn_sequence}:llm"),
                 )
             except _LLMExecutionBlock as blocked:
+                blocked_loop = (blocked.loop if
+                    isinstance(blocked, _AdapterPreReturnExecutionBlock) else waiting)
                 return AgentLoopExecutionBlock(
-                    loop=waiting,
+                    loop=blocked_loop,
                     block_authority=blocked.authority,
                     timing_observation=self._operation_timing_observation(
-                        execution, waiting.loop_id))
+                        execution, blocked_loop.loop_id))
             except LLMInputPortInterrupted as interrupted:
                 if not self._interruption_requested(execution):
                     raise AgentLoopProtocolError(
@@ -1046,11 +1170,13 @@ class AgentLoopService:
                 loop, actions = self._settle_stored_turn(
                     execution, loop, turn, idempotency_key=turn_key)
             except _LLMExecutionBlock as blocked:
+                blocked_loop = (blocked.loop if
+                    isinstance(blocked, _AdapterPreReturnExecutionBlock) else loop)
                 return AgentLoopExecutionBlock(
-                    loop=loop,
+                    loop=blocked_loop,
                     block_authority=blocked.authority,
                     timing_observation=self._operation_timing_observation(
-                        execution, loop.loop_id))
+                        execution, blocked_loop.loop_id))
             except Exception as exc:
                 return self._block_from_bottom_error(
                     execution, loop, exc,
@@ -1343,6 +1469,99 @@ class AgentLoopService:
             raise AgentLoopProtocolError("managed scheduler omitted an original turn item")
         return {item.ordinal: item for item in batch.outcomes}
 
+    def _ordered_external_turn_enabled(self, prepared):
+        """Use the original stock owner gateway only, never an arbitrary port."""
+        from cpn.rpnh.control_server import RegistryGateway
+        from .optional_execution import OptionalAgentLoopRegistryService
+        from .action_execution import ActionExecutionMixin
+        from .mechanical_lifecycle import AgentLoopMechanicalLifecycle
+        from .workspace import WorkspaceExecutionMixin
+        if (type(self) is not AgentLoopService
+                or type(self._registry) is not RegistryGateway):
+            return False
+        methods = self._registry._methods
+        settle = methods.get("settle_agent_turn_actions_v1")
+        service = getattr(settle, "__self__", None)
+        prepare = methods.get("prepare_workspace_action_execution_v1")
+        if (type(service) is not OptionalAgentLoopRegistryService
+                or getattr(settle, "__func__", None)
+                    is not ActionExecutionMixin.settle_agent_turn_actions_v1
+                or getattr(prepare, "__self__", None) is not service
+                or getattr(prepare, "__func__", None)
+                    is not WorkspaceExecutionMixin.prepare_workspace_action_execution_v1
+                or type(service.mechanical_lifecycle) is not AgentLoopMechanicalLifecycle
+                or not callable(getattr(service, "ordered_effect_interruption_requested", None))):
+            return False
+        # Monitored workspace retains its original exclusive/special path.
+        # In particular, never perform an earlier action before its original
+        # sync-preparation rejection for a mixed unsupported monitored turn.
+        if any(isinstance(item.validation, ValidatedAgentToolAction)
+               and item.validation.tool_name == "workspace"
+               and workspace_execution_mode(item.validation.arguments) == "monitored"
+               for item in prepared):
+            return False
+        return any(isinstance(item.validation, ValidatedAgentToolAction)
+                   and (item.validation.tool_name == "delegate_leaf"
+                        or (item.validation.tool_name == "workspace"
+                            and workspace_execution_mode(item.validation.arguments) == "sync"))
+                   for item in prepared)
+
+    def _run_ordered_external_action(self, pending, execution, stored, turn,
+                                     *, settlement_key, workspace_root):
+        """Only the current owner-authorized ordinal reaches a real worker."""
+        from .action_execution import OrderedExternalActionOutcome
+        request = pending.request
+        if self._interruption_requested(execution):
+            return OrderedExternalActionOutcome(pending, "not_started"), workspace_root
+        if request.kind == "delegate":
+            try:
+                results = self._resolve_parent_owned_delegated_subtasks(
+                    execution, stored, turn, (request.prepared,),
+                    parent_settlement_idempotency_key=settlement_key)
+            except LLMInputPortInterrupted:
+                if not self._interruption_requested(execution):
+                    raise AgentLoopProtocolError(
+                        "delegated LLM input reported interruption without an owner stop")
+                return OrderedExternalActionOutcome(pending, "interrupted"), workspace_root
+            action_id = request.prepared.validation.action_id
+            if set(results) != {action_id}:
+                raise AgentLoopProtocolError("delegated continuation lacks its exact parent result")
+            return OrderedExternalActionOutcome(pending, "returned", results[action_id]), workspace_root
+        if request.kind != "workspace":
+            raise AgentLoopProtocolError("unknown ordered external action kind")
+        material = self._registry.prepare_workspace_action_execution_v1(
+            execution, stored, turn, request.prepared)
+        if self._workspace_runner is None:
+            raise AgentLoopProtocolError("workspace action requires a worker-side runner")
+        from pathlib import Path
+        from cpn.rpnh.workspace_settlement import _restore_tree, _tree_files
+        current_root = Path(str(material["cwd"]))
+        if workspace_root is not None and current_root != workspace_root:
+            raise AgentLoopProtocolError("one action batch crossed firing workspaces")
+        workspace_root = current_root
+        # A later stop restores only the current opaque workspace command,
+        # never a prior returned semantic write or completed workspace action.
+        if self._interruption_requested(execution):
+            return OrderedExternalActionOutcome(pending, "not_started"), workspace_root
+        snapshot = _tree_files(current_root)
+        if self._interruption_requested(execution):
+            return OrderedExternalActionOutcome(pending, "not_started"), workspace_root
+        result = self._workspace_runner(**dict(material))
+        fields = {"status", "exit_code", "stdout", "stderr",
+                  "output_truncated", "command_started"}
+        if not isinstance(result, Mapping) or set(result) != fields:
+            raise AgentLoopProtocolError("workspace worker returned no exact mechanical result")
+        if result["status"] == "interrupted":
+            if (not self._interruption_requested(execution)
+                    or type(result["command_started"]) is not bool
+                    or (result["exit_code"] is not None and type(result["exit_code"]) is not int)):
+                raise AgentLoopProtocolError("workspace interruption lacks its exact owner/worker observation")
+            _restore_tree(current_root, snapshot)
+            return OrderedExternalActionOutcome(pending, "interrupted", dict(result)), workspace_root
+        # A real completion is not turned into a rejected/not-dispatched
+        # action just because a stop is noticed after the worker returned.
+        return OrderedExternalActionOutcome(pending, "returned", dict(result)), workspace_root
+
     def _settle_stored_turn(
         self, execution: object, stored: AgentLoopSnapshot,
         turn: AgentTurnRecord | AgentLengthInterruptionRecord, *,
@@ -1428,9 +1647,10 @@ class AgentLoopService:
                 pass
             else:
                 tool_program_results[prepared[0].validation.action_id] = result
+        ordered_external_actions = self._ordered_external_turn_enabled(prepared)
         workspace_snapshot = None
         workspace_root = None
-        for prepared_action in prepared:
+        for prepared_action in (() if ordered_external_actions else prepared):
             action_validation = prepared_action.validation
             if (isinstance(action_validation, ValidatedAgentToolAction)
                     and action_validation.tool_name == "workspace"):
@@ -1459,7 +1679,8 @@ class AgentLoopService:
                         execution, stored, turn, prepared,
                         permitted_tool_names=permitted_tool_names,
                         idempotency_key=idempotency_key)
-        if self._interruption_requested(execution) and not tool_program_results:
+        if (not ordered_external_actions and self._interruption_requested(execution)
+                and not tool_program_results):
             if workspace_snapshot is not None:
                 assert workspace_root is not None
                 from cpn.rpnh.workspace_settlement import _restore_tree
@@ -1492,7 +1713,7 @@ class AgentLoopService:
         else:
             try:
                 delegated_results = self._resolve_parent_owned_delegated_subtasks(
-                    execution, stored, turn, prepared,
+                    execution, stored, turn, (() if ordered_external_actions else prepared),
                     parent_settlement_idempotency_key=(
                         f"{idempotency_key}:actions"))
             except LLMInputPortInterrupted:
@@ -1516,7 +1737,7 @@ class AgentLoopService:
             managed_settlement_kwargs = (
                 {"managed_tool_outcomes": managed_outcomes}
                 if managed_outcomes is not None else {})
-            from .action_execution import PendingManagedAction
+            from .action_execution import PendingManagedAction, PendingOrderedExternalAction
             continuation = {}
             while True:
                 settlement = self._registry.settle_agent_turn_actions_v1(
@@ -1527,22 +1748,51 @@ class AgentLoopService:
                     **delegated_settlement_kwargs,
                     **managed_settlement_kwargs,
                     **continuation,
+                    **({"ordered_external_actions": True} if ordered_external_actions else {}),
                     **({"tool_program_results": tool_program_results}
                        if tool_program_results else {}),
                     external_tool_results=external_tool_results,
                     **settlement_timing_kwargs)
+                if type(settlement) is PendingOrderedExternalAction:
+                    if not ordered_external_actions:
+                        raise AgentLoopProtocolError("legacy port returned an unexpected ordered action")
+                    outcome, workspace_root = self._run_ordered_external_action(
+                        settlement, execution, stored, turn,
+                        settlement_key=f"{idempotency_key}:actions",
+                        workspace_root=workspace_root)
+                    continuation = {"ordered_external_outcome": outcome}
+                    continue
                 if not isinstance(settlement, PendingManagedAction):
                     break
                 scheduler, _bindings = self._registry.managed_agent_scheduler_v1(
                     execution, stored)
                 call = settlement.call
-                batch = scheduler.run(
-                    (call,), operation_key=str(execution.operation_execution_lease_ref.version_id),
-                    prepare=lambda item: self._registry.prepare_managed_agent_call_v1(
-                        execution, stored, turn, item),
-                    finish=lambda item, completion: self._registry.finish_managed_agent_call_v1(
-                        execution, stored, turn, call, item, completion),
-                    cancelled=lambda: self._interruption_requested(execution))
+                if settlement.group:
+                    group = settlement.group
+                    by_id = {member.call_id: member for member in group}
+                    def finish(item, completion):
+                        material = json.loads(item.receipt_material)
+                        member = by_id[material["call_id"]]
+                        return self._registry.finish_managed_agent_call_v1(
+                            execution, stored, turn, member, item, completion)
+                    batch = scheduler.run(
+                        group, operation_key=str(execution.operation_execution_lease_ref.version_id),
+                        prepare=lambda item: self._registry.prepare_managed_agent_call_v1(
+                            execution, stored, turn, item),
+                        finish=finish,
+                        cancelled=lambda: self._interruption_requested(execution))
+                    if (tuple((item.ordinal, item.call_id) for item in batch.outcomes)
+                            != tuple((member.ordinal, member.call_id) for member in group)):
+                        raise AgentLoopProtocolError(
+                            "managed scheduler omitted an original group item")
+                else:
+                    batch = scheduler.run(
+                        (call,), operation_key=str(execution.operation_execution_lease_ref.version_id),
+                        prepare=lambda item: self._registry.prepare_managed_agent_call_v1(
+                            execution, stored, turn, item),
+                        finish=lambda item, completion: self._registry.finish_managed_agent_call_v1(
+                            execution, stored, turn, call, item, completion),
+                        cancelled=lambda: self._interruption_requested(execution))
                 managed_settlement_kwargs = {"managed_tool_outcomes": {
                     item.ordinal: item for item in batch.outcomes}}
                 continuation = {"managed_turn_continuation": settlement}
@@ -1623,6 +1873,59 @@ class AgentLoopService:
                 "operation interruption probe returned no boolean")
         return requested
 
+    def _schedule_leaf_managed_batch(self, execution, loop, pending):
+        """Outside sole Owner: same original run scheduler, actual gateway callbacks."""
+        from .delegated_selected import PendingLeafManagedBatch
+        from cpn.plugins.managed_scheduler import ManagedToolBatchResult, ManagedToolOutcome
+        from cpn.plugins.managed_tools import (ManagedInvocationObservation,
+            ManagedPluginInvocationReconciliationRequired, PreparedManagedInvocation,
+            ManagedWorkerCompletion, execute_prepared_invocation)
+        if type(pending) is not PendingLeafManagedBatch:
+            raise AgentLoopProtocolError("selected leaf scheduler requires actual Owner continuation")
+        members = pending.members
+        calls = tuple(m.call for m in members)
+        by_id = {c.call_id:c for c in calls}
+        prepare = lambda call: self._registry.prepare_leaf_managed_member_v1(pending, call)
+        def finish(admitted, completion):
+            material = json.loads(admitted.receipt_material)
+            return self._registry.finish_leaf_managed_member_v1(pending, by_id[material["call_id"]], admitted, completion)
+        cancelled = lambda: self._interruption_requested(execution)
+        selected = self._registry.managed_agent_scheduler_v1(execution, loop)
+        if selected is not None:
+            scheduler, _bindings = selected
+            return scheduler.run(calls, operation_key=str(execution.operation_execution_lease_ref.version_id),
+                prepare=prepare, finish=finish, cancelled=cancelled)
+        # No shared policy was configured: keep original synchronous semantic
+        # but execute/wait strictly outside Owner. No new pool or policy.
+        if len(calls) != 1:
+            raise AgentLoopProtocolError("unconfigured leaf managed dispatch must be one member")
+        call = calls[0]; admitted = None
+        if cancelled():
+            return ManagedToolBatchResult((ManagedToolOutcome(call.ordinal,call.call_id,not_started=True),),False,True)
+        try:
+            admitted = prepare(call)
+            if isinstance(admitted, ManagedInvocationObservation):
+                result = admitted.future.result()
+            elif isinstance(admitted, PreparedManagedInvocation):
+                try:
+                    completion = execute_prepared_invocation(admitted, cancelled=cancelled)
+                except BaseException:
+                    completion = ManagedWorkerCompletion(error_code="worker_observation_lost", observation_lost=True)
+                result = finish(admitted, completion)
+            else:
+                raise AgentLoopProtocolError("selected leaf Owner returned no admitted work")
+            item = ManagedToolOutcome(call.ordinal,call.call_id,result=result)
+            unknown = False
+        except BaseException as exc:
+            # Observation wait is on this outer thread. An abnormal
+            # process/thread observation is uncertainty, not a leaf success.
+            if not isinstance(exc, Exception):
+                exc = ManagedPluginInvocationReconciliationRequired("selected leaf outer observation lost")
+            item = ManagedToolOutcome(call.ordinal,call.call_id,error=exc)
+            unknown = isinstance(exc, ManagedPluginInvocationReconciliationRequired) or (
+                isinstance(admitted, PreparedManagedInvocation) and not getattr(exc,"evidence",None))
+        return ManagedToolBatchResult((item,),unknown,bool(cancelled()))
+
     def _resolve_parent_owned_delegated_subtasks(
             self, execution: object, stored: AgentLoopSnapshot,
             turn: AgentTurnRecord, prepared_actions: tuple[object, ...], *,
@@ -1674,26 +1977,45 @@ class AgentLoopService:
                         prepared, PreparedParentOwnedDelegatedSubtaskCall):
                     raise AgentLoopProtocolError(
                         "Registry returned no prepared delegated subtask call")
-                response_bytes = request_turn(
-                    prepared,
-                    idempotency_key=(
-                        f"{parent_settlement_idempotency_key}:delegate:"
-                        f"{action.tool_call.tool_call_ordinal}:"
-                        f"{leaf_turn_sequence}:length-replay:"
-                        f"{length_replay_ordinal}:dispatch"))
-                if response_bytes is None:
-                    continue
-                outcome = (
-                    self._registry
-                    .settle_parent_owned_delegated_subtask_tool_step_v1(
-                        execution, stored, turn, action, prepared,
-                        response_bytes,
-                        prior_leaf_steps=prior_steps,
+                try:
+                    response_bytes = request_turn(
+                        prepared,
                         idempotency_key=(
                             f"{parent_settlement_idempotency_key}:delegate:"
                             f"{action.tool_call.tool_call_ordinal}:"
                             f"{leaf_turn_sequence}:length-replay:"
-                            f"{length_replay_ordinal}:settle")))
+                            f"{length_replay_ordinal}:dispatch"))
+                except _RegisteredOptionalPreReturnProtocolFailure as failure:
+                    if prepared.prepared_context.loop != stored:
+                        raise AgentLoopProtocolError(
+                            "delegated adapter rejection crossed its actual parent loop") from failure
+                    raise _block_selected_adapter_pre_return(
+                        self._registry, execution, stored, prepared.attempt, failure,
+                        boundary="llm_adapter_pre_return_delegated") from failure
+                if response_bytes is None:
+                    continue
+                settlement_key = (
+                    f"{parent_settlement_idempotency_key}:delegate:"
+                    f"{action.tool_call.tool_call_ordinal}:"
+                    f"{leaf_turn_sequence}:length-replay:"
+                    f"{length_replay_ordinal}:settle")
+                settle = self._registry.settle_parent_owned_delegated_subtask_tool_step_v1
+                outcome = settle(execution, stored, turn, action, prepared, response_bytes,
+                    prior_leaf_steps=prior_steps, idempotency_key=settlement_key)
+                from .delegated_selected import PendingLeafManagedBatch, LeafInterrupted
+                while isinstance(outcome, PendingLeafManagedBatch):
+                    batch = self._schedule_leaf_managed_batch(execution, stored, outcome)
+                    outcome = settle(execution, stored, turn, action, prepared, response_bytes,
+                        prior_leaf_steps=prior_steps, idempotency_key=settlement_key,
+                        managed_leaf_continuation=outcome, managed_leaf_batch=batch)
+                if (isinstance(outcome, tuple) and len(outcome)==2
+                        and isinstance(outcome[0], OperationExecutionBlockAuthority)
+                        and isinstance(outcome[1], AgentLoopSnapshot)):
+                    raise _LLMExecutionBlock(outcome[0], outcome[1])
+                if isinstance(outcome, LeafInterrupted):
+                    if not self._interruption_requested(execution):
+                        raise AgentLoopProtocolError("selected leaf interruption lacks actual Owner stop")
+                    raise LLMInputPortInterrupted(submission_state="not_submitted")
                 if isinstance(outcome, ParentOwnedDelegatedSubtaskResult):
                     if (outcome.parent_action_ref
                             != prepared.request.parent_action_ref

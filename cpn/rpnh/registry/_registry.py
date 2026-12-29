@@ -32,7 +32,12 @@ class _RegistryCore:
                  project_task_id: TypedId | None = None,
                  project_catalog_ref: VersionRef | None = None,
                  read_only: bool = False,
-                 catalog: SchemaCatalog | None = None) -> None:
+                 catalog: SchemaCatalog | None = None,
+                 _fresh_catalog_command_storage: str = "plain") -> None:
+        from ._event_store.catalog_command_storage import PLAIN, require_fresh_catalog_storage_profile
+        require_fresh_catalog_storage_profile(_fresh_catalog_command_storage)
+        if _fresh_catalog_command_storage != PLAIN and not create:
+            raise ValueError("catalog command storage can only be selected on a fresh Registry")
         if create and read_only:
             raise TypeError("a read-only Registry cannot be created")
         self.read_only = bool(read_only)
@@ -53,7 +58,8 @@ class _RegistryCore:
         # The default is mechanical only; no component/workflow loading occurs.
         self.catalog = SchemaCatalog() if catalog is None else catalog
         self.event_store = EventStore(
-            database_path, self.catalog, read_only=self.read_only)
+            database_path, self.catalog, read_only=self.read_only,
+            _fresh_catalog_command_storage=_fresh_catalog_command_storage)
         self.object_store = ObjectStore(
             self.root / "objects", self.catalog, read_only=self.read_only)
         self.relations = RelationStore(self.event_store)

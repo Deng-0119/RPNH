@@ -57,6 +57,9 @@
         },
         "parallel_tool_calls": {
           "type": "boolean"
+        },
+        "stream_completion_mode": {
+          "const": "openai_chat_sse_v1"
         }
       }
     }
@@ -93,7 +96,7 @@
           "additionalProperties": false,
           "properties": {
             "strategy": {
-              "const": "bounded_same_route_health_probe/v1"
+              "enum": ["bounded_same_route_health_probe/v1", "bounded_same_route_health_probe/v2"]
             },
             "max_probe_attempts": {
               "type": "integer",
@@ -114,6 +117,44 @@
             "max_probe_attempts",
             "probe_timeout_budget_seconds",
             "max_probe_success_formal_failure_cycles"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "strategy": {
+              "const": "bounded_same_route_health_probe/v3"
+            },
+            "max_probe_attempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "probe_timeout_budget_seconds": {
+              "$ref": "#/definitions/positiveInteger"
+            },
+            "max_probe_success_formal_failure_cycles": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "backoff_initial_seconds": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "backoff_max_seconds": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          },
+          "required": [
+            "strategy",
+            "max_probe_attempts",
+            "probe_timeout_budget_seconds",
+            "max_probe_success_formal_failure_cycles",
+            "backoff_initial_seconds",
+            "backoff_max_seconds"
           ]
         },
         {

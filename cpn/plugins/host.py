@@ -477,7 +477,7 @@ class NativePluginHost:
                         "mcp_catalog_page_invalid", "mcp_catalog_cursor_invalid", "mcp_catalog_duplicate_name",
                         "mcp_catalog_tool_invalid", "mcp_catalog_incomplete", "mcp_catalog_after_terminal_page",
                         "mcp_protocol_version_unsupported", "mcp_tools_not_supported", "mcp_selected_tool_missing",
-                        "mcp_selected_tool_changed", "mcp_result_limit_exceeded", "mcp_remote_protocol_error",
+                        "mcp_selected_tool_changed", "mcp_catalog_unstable", "mcp_result_limit_exceeded", "mcp_remote_protocol_error",
                         "mcp_response_unknown"}:
             raise PluginError("unknown plugin failure code")
         from .worker import WorkerFailure

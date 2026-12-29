@@ -235,6 +235,67 @@ local-process request runs with the destination Registry run root as its current
 working directory. Bridge scratch data therefore stays inside the user-owned
 run instead of requiring the installed source tree or `/tmp` to be writable.
 
+
+### Authoring a local-process producer
+
+The framework's local-process contract is one complete, canonical
+`llm_response_envelope/v1` document on stdout, not an arbitrary JSON object,
+JSON Lines stream, interactive chat output, or provider-native response. Read
+the request from stdin and construct the response document in your wrapper.
+Emit it with the framework's existing response encoder:
+
+```python
+import sys
+from cpn.rpnh.response_protocol import canonicalize_llm_response_payload
+
+response = {
+    "protocol": "llm_response_envelope/v1",
+    "text": "Anonymous offline result",
+    "tool_calls": [],
+}
+sys.stdout.buffer.write(canonicalize_llm_response_payload(response))
+```
+
+The encoder validates the envelope and emits strict deterministic bytes. It
+serializes with sorted object keys, ASCII escaping, no inter-token whitespace,
+finite JSON values, and no extra newline. Decoded Unicode text is preserved.
+A tool call's `arguments` is a string carrier; do not parse/rewrite it merely to
+format the outer response, change action IDs, or reorder calls. Actual tool
+argument validation, selected catalog, permission and Registry settlement
+remain the runtime's responsibility. Send diagnostic progress to stderr rather
+than stdout. A legitimate user-authorized provider wrapper can translate its own
+protocol into this document; RPNH does not automatically translate arbitrary
+stdout, trim extra lines or retry a rejected response.
+
+Before registering a newly written wrapper or changing its serialization, test
+a single already-obtained response from an offline author fixture in the same
+installed RPNH environment. For a source checkout the checker is
+`examples/_support/local_response_check.py`. Installed users can export an
+editable example that contains it:
+
+```bash
+rpnh examples export --example hybrid_summary --output ./producer-example
+python ./producer-example/examples/_support/local_response_check.py < sample-response.json
+```
+
+The checker never launches the wrapper, calls a model, modifies a profile or
+creates a run. It exits 0 for exact canonical bytes, 1 for a valid envelope with
+noncanonical bytes, and 2 for an invalid envelope. The diagnostic omits the
+response body and is not itself a model-response envelope. A valid sample does
+not certify future responses, tool authorization, model availability, or
+business completion. Non-Python producers can use the same sample check; the
+canonicalizer is the single reference implementation, not an instruction to
+handwrite and duplicate a JSON codec.
+
+When a normal run reports `response_protocol_invalid` with
+`ResponseEnvelopeError`, preserve the original attempt, response (if safely
+retained), submission state and runtime evidence. A response observed by the
+adapter is not a registered tool action or a terminal result. Diagnose the
+producer on its separately acquired sample, correct the producer at emission,
+and follow the ordinary checkpoint/re-entry and external-effect reconciliation
+rules for any necessary new activation. Do not replace historical bytes or
+resend an observed/unknown attempt to make the prior run appear completed.
+
 ## Alternate locations
 
 `RPNH_PROVIDER_CATALOG`, `RPNH_PROFILE_DIR`, and `RPNH_CONFIG` can relocate the

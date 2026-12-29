@@ -1080,8 +1080,8 @@ def build_agent_workflow_module(
     graph_component = WORKFLOW_GRAPH_COMPONENT_V4_KEY if has_plugins else WORKFLOW_GRAPH_COMPONENT_V3_KEY
     plugin_schemas = []
     if has_plugins:
-        from cpn.plugins.host import BINDING_SCHEMA, schema_key
-        plugin_schemas.append(BINDING_SCHEMA)
+        from cpn.plugins.host import binding_schema, schema_key
+        plugin_schemas.append(binding_schema(plugin_catalog))
         plugin_schemas.extend(schema_key(plugin_catalog, node.execution.plugin, "capability")
                               for node in graph.nodes if node.execution.plugin is not None)
     schemas = tuple(dict.fromkeys((

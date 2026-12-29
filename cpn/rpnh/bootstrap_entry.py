@@ -50,7 +50,8 @@ def main(argv=None, *, observe=None, update_main=None, base_python=None, registe
     runtime_choice.add_argument("--runtime-bindings", type=Path, help="complete observed runtime bindings for the original installer")
     p.add_argument("--components", type=Path)
     p.add_argument("--select", choices=("auto", "basic", "codex", "opencode", "dsh", "dsh-web"))
-    p.add_argument("--extra", action="append", default=[], choices=("mcp", "skills"))
+    p.add_argument("--extra", action="append", default=[], choices=("mcp", "skills", "stream-openai"),
+                   help="explicit optional Python dependency; repeat for selected supported extras (default: none)")
     p.add_argument("--platform", type=Path, help="actual observed platform JSON; native status is not guessed")
     p.add_argument("--root", type=Path, help="new application root; defaults to Linux user data directory")
     p.add_argument("--bin-dir", type=Path, help="explicit existing user command directory; never changes PATH or replaces a command")

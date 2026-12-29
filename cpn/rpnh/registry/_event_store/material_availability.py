@@ -6,6 +6,8 @@ with its exact trusted command and original registered operation closure.
 """
 from __future__ import annotations
 
+from .catalog_command_storage import load_command_row
+
 import json
 import sqlite3
 from collections.abc import Mapping
@@ -212,9 +214,9 @@ def read_plan(store, db, task_id, ref, *, action=None, current=False, validate_t
     if validate_targets:
         for target in value["target_resource_refs"]:
             _target(store, db, task_id, target)
-    row = db.execute("SELECT e.ordinal,t.command_json FROM objects o JOIN events e ON e.event_id=o.published_event_id "
+    row = db.execute("SELECT e.ordinal,t.command_json,t.idempotency_key FROM objects o JOIN events e ON e.event_id=o.published_event_id "
         "JOIN transactions t ON t.transaction_id=o.transaction_id WHERE o.version_id=?", (ref["version_id"],)).fetchone()
-    material = json.loads(row["command_json"])
+    material = load_command_row(row)
     recorded = material.get("objects", ())
     if (value["source_cut"] >= row["ordinal"] or len(recorded) != 1
             or recorded[0].get("metadata") != dict(item.metadata)
@@ -450,7 +452,7 @@ def _disable_command_candidates(store, db, task_id):
     result = {}
     def trusted_transaction(identity):
         tx = db.execute("SELECT * FROM transactions WHERE transaction_id=?", (identity,)).fetchone()
-        action = None if tx is None else json.loads(tx["command_json"]).get("user_collaboration")
+        action = None if tx is None else load_command_row(tx).get("user_collaboration")
         return (tx is not None and tx["task_id"] == str(task_id)
                 and isinstance(action, dict) and action.get("kind") == "material_submit")
     for row in db.execute("SELECT o.* FROM objects o JOIN transactions t ON t.transaction_id=o.transaction_id "
@@ -469,7 +471,7 @@ def _disable_command_candidates(store, db, task_id):
     rows = db.execute("SELECT * FROM transactions WHERE task_id=? AND "
         "json_extract(command_json,'$.user_collaboration.kind')='material_submit'", (str(task_id),)).fetchall()
     for row in rows:
-        material = json.loads(row["command_json"])
+        material = load_command_row(row)
         for item in material.get("objects", ()):
             if item.get("metadata", {}).get("descriptors", {}).get("owner_material_operation") == "disable_versions":
                 if row["status"] != "committed":
@@ -541,7 +543,7 @@ def source_governs_materials_at(store, db, task_id):
     for row in db.execute("SELECT t.* FROM transactions t WHERE t.task_id=? AND EXISTS "
             "(SELECT 1 FROM json_each(t.command_json,'$.events') e WHERE json_extract(e.value,'$.event_type')='net_adopted/v1')",
             (str(task_id),)).fetchall():
-        material = json.loads(row["command_json"])
+        material = load_command_row(row)
         for entry in material.get("events", ()):
             if entry.get("event_type") != "net_adopted/v1":
                 continue

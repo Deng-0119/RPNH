@@ -984,14 +984,37 @@ class ComparisonProvider:
     """Independent read-only viewer; deliberately has no raw-net __call__."""
     comparison_only = True
 
-    def __init__(self, session, *, host_limits=None):
+    def __init__(self, session, *, host_limits=None, artifact_save_destination=None):
         from threading import RLock
         self.session = session
         self.host_limits = _host_limits(host_limits)
         self._selection_pages = {}
         self._lock = RLock()
         from .registry_browser import RegistryBrowserProvider
-        self._registry_browser = RegistryBrowserProvider(session, lock=self._lock)
+        self._registry_browser = RegistryBrowserProvider(session, lock=self._lock,
+            artifact_save_destination=artifact_save_destination)
+
+    @property
+    def selected_execution_review_enabled(self):
+        from cpn.rpnh.collaboration.selected_execution_review import enabled
+        return enabled(self.session)
+
+    def selected_execution_review(self, selection):
+        from cpn.rpnh.collaboration.selected_execution_review import review_selected_execution
+        with self._lock:
+            return review_selected_execution(self.session, selection)
+
+    def selected_turn_investigation(self, selection):
+        from cpn.rpnh.selected_turn_investigation import investigate_selected_turns
+        with self._lock:
+            return investigate_selected_turns(self.session,selection)
+
+    @property
+    def artifact_save_enabled(self):
+        return self._registry_browser.artifact_save_enabled
+
+    def save_registered_artifact(self, *, handle, transport_max):
+        return self._registry_browser.save_registered_artifact(handle=handle, transport_max=transport_max)
 
     def registry_browser(self, params):
         return self._registry_browser.registry_browser(params)

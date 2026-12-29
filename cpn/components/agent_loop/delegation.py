@@ -312,8 +312,19 @@ class DelegationExecutionMixin:
                 "delegated resources exceed the parent Registry grants")
 
         child_tools = derive_atomic_subtask_tools(parent_tool_catalog)
+        from . import delegated_selected
+        _backend_ref, _backend_prepared, selected_backend = self._static(
+            context, "optional_agent_backend")
+        leaf_policy = delegated_selected.selected_policy(
+            self, execution, context, loop, json.loads(selected_backend))
+        navigation_rows = ()
+        if leaf_policy is not None:
+            child_tools = delegated_selected.selected_tools(
+                self, execution, context, parent_tool_catalog, child_tools)
+            navigation_rows = delegated_selected.navigation(
+                self, execution, context, loop, selected)
         child_tool_names = tuple(str(item["name"]) for item in child_tools)
-        if (not child_tool_names
+        if ((not child_tool_names and leaf_policy is None)
                 or {"delegate_leaf", "request_resource"}
                 & set(child_tool_names)
                 or set(child_tool_names) - set(parent_tool_catalog.tool_names)):
@@ -350,6 +361,7 @@ class DelegationExecutionMixin:
                     extensions={
                         "registry.parent_owned_delegated_subtask/v1": {
                             "parent_action_id": validation.action_id,
+                            "parent_action_ref": _ref_payload(parent_action_ref),
                             "child_session_id": child_session_id}},
                     input_resource_refs=(loop.tool_catalog_ref,),
                     intended_boundary="not_applicable"),
@@ -395,6 +407,23 @@ class DelegationExecutionMixin:
             }).decode("utf-8")},
             *history_messages,
         ]
+        if leaf_policy is not None:
+            messages[0]["content"] = (
+                "You are a depth-one child session under this parent firing. "
+                "Complete exactly the delegated instruction and return a concrete text result. "
+                "Use only this actual read-only atomic tool catalog and the selected exact Registry "
+                "resources. The locator metadata below is not the body; read_file/search_text "
+                "can use the selected path without searching a directory or staging other inputs. "
+                "Registered managed read tools use the original owner authorization. "
+                "If an input or tool is unavailable, state the limitation and let the parent use its "
+                "original authorized route. The parent alone writes/submits the result.")
+            messages[1]["content"] = canonical_json({
+                "instruction": validation.arguments["instruction"],
+                "readable_resource_refs": [_resource_payload(ref) for ref in selected],
+                "selected_material_navigation": navigation_rows,
+                "unsupported_tools": [name for name in parent_tool_catalog.tool_names
+                                      if name not in child_tool_names],
+            }).decode("utf-8")
         from cpn.components.request_protocol import (
             validate_llm_request_message_history,
         )
@@ -472,8 +501,7 @@ class DelegationExecutionMixin:
             context, request_ref, "llm_prompt",
             idempotency_key + ":request-delivery")
         request_prepared = self.kernel._firing_prepared(context, request_ref)
-        backend_ref, _backend_prepared, backend_payload = self._static(
-            context, "optional_agent_backend")
+        backend_ref, backend_payload = _backend_ref, selected_backend
         transport_ref, _transport_prepared, transport_payload = self._static(
             context, "optional_agent_transport")
         backend = json.loads(backend_payload)
@@ -625,6 +653,44 @@ class DelegationExecutionMixin:
             prior_llm_invocation_refs=prior_invocation_refs)
 
     def settle_parent_owned_delegated_subtask_tool_step_v1(self, execution, loop, turn, action, prepared, response_bytes, *,
+            prior_leaf_steps, idempotency_key, managed_leaf_continuation=None, managed_leaf_batch=None):
+        from . import delegated_selected as ds
+        from cpn.plugins.managed_scheduler import ManagedToolBatchResult
+        scope = (execution, loop, turn, action, prepared, response_bytes, prior_leaf_steps, idempotency_key)
+        pending = managed_leaf_continuation
+        if pending is None:
+            if managed_leaf_batch is not None:
+                raise ResourceIntegrityFault("selected leaf outcome without paused Owner")
+            iterator = self._settle_parent_owned_delegated_subtask_tool_step_v1(
+                execution, loop, turn, action, prepared, response_bytes,
+                prior_leaf_steps=prior_leaf_steps, idempotency_key=idempotency_key)
+        else:
+            ds._live_pending(self, pending)
+            if (pending.settlement_scope != scope or type(managed_leaf_batch) is not ManagedToolBatchResult
+                    or tuple((o.ordinal,o.call_id) for o in managed_leaf_batch.outcomes)
+                    != tuple((m.call.ordinal,m.call.call_id) for m in pending.members)):
+                raise ResourceIntegrityFault("selected leaf batch crossed its exact continuation")
+            ds.validate_observed_batch(pending, managed_leaf_batch)
+            pending.consumed = True
+            iterator = pending.continuation
+        try:
+            members = next(iterator) if pending is None else iterator.send(managed_leaf_batch)
+        except StopIteration as complete:
+            return complete.value
+        if (not isinstance(members, tuple) or not members
+                or any(type(m) is not ds.LeafManagedMember for m in members)):
+            raise ResourceIntegrityFault("invalid selected leaf managed continuation")
+        return ds.PendingLeafManagedBatch(self, scope, members, iterator)
+
+    def prepare_leaf_managed_member_v1(self, pending, call):
+        from .delegated_selected import prepare_managed_member
+        return prepare_managed_member(self, pending, call)
+
+    def finish_leaf_managed_member_v1(self, pending, call, admitted, completion):
+        from .delegated_selected import finish_managed_member
+        return finish_managed_member(self, pending, call, admitted, completion)
+
+    def _settle_parent_owned_delegated_subtask_tool_step_v1(self, execution, loop, turn, action, prepared, response_bytes, *,
             prior_leaf_steps, idempotency_key):
         execution = self._execution(execution, loop)
         self._current(loop)
@@ -677,6 +743,48 @@ class DelegationExecutionMixin:
         except Exception as exc:
             raise OptionalAgentCapabilityUnavailable(
                 "delegated input port has not committed the exact raw return") from exc
+        from . import delegated_selected
+        _backend_ref, _backend_prepared, selected_backend = self._static(
+            context, "optional_agent_backend")
+        leaf_policy = delegated_selected.selected_policy(
+            self, execution, context, loop, json.loads(selected_backend))
+        navigation_rows = ()
+        if leaf_policy is not None:
+            # Require the real registered canonical provider bytes, not caller
+            # supplied observation. A differently adapted provider is not v6.
+            if canonicalize_llm_response_payload(_raw_payload) != payload:
+                raise ResourceIntegrityFault("selected leaf settlement differs from its exact raw return")
+            actual_request = self.kernel._read_firing_registered(
+                context, prepared.prepared_context.request_ref)
+            actual_catalog = self.kernel._read_firing_registered(
+                context, prepared.prepared_context.tool_catalog_ref)
+            catalog_owner = prepared.prepared_context.tool_catalog_prepared.metadata["extensions"][
+                "registry.parent_owned_delegated_subtask/v1"]
+            if (catalog_owner.get("parent_action_id") != prepared.request.action_id
+                    or catalog_owner.get("parent_action_ref") != _ref_payload(prepared.request.parent_action_ref)
+                    or catalog_owner.get("child_session_id") != prepared.request.child_session_id
+                    or actual_request != prepared.prepared_context.request_payload
+                    or actual_catalog != prepared.prepared_context.tool_catalog_payload
+                    or invocation.get("tool_catalog_ref") != _resource_payload(prepared.prepared_context.tool_catalog_ref)
+                    or invocation.get("agent_loop_ref") != _ref_payload(prepared.request.parent_agent_loop_ref)
+                    or invocation.get("operation_binding_ref") != _ref_payload(context.operation_binding_ref)
+                    or invocation.get("invocation_ref") != _ref_payload(context.invocation_ref)):
+                raise ResourceIntegrityFault("selected leaf crossed its registered call material")
+            original_selected = tuple(_resource_from_payload(raw)
+                for raw in action.validation.arguments["resource_refs"])
+            if original_selected != prepared.request.readable_resource_refs:
+                raise ResourceIntegrityFault("selected leaf differs from actual parent selected resources")
+            actual_message = json.loads(actual_request)["messages"][1]
+            actual_input = json.loads(actual_message["content"])
+            if (actual_input.get("readable_resource_refs") != [_resource_payload(ref) for ref in original_selected]
+                    or tuple(parse_agent_tool_catalog(actual_catalog).tool_names) != prepared.request.allowed_tool_names):
+                raise ResourceIntegrityFault("selected leaf registered navigation or catalog changed")
+            navigation_rows = delegated_selected.navigation(
+                self, execution, context, loop, original_selected)
+            # A later legitimate availability change must not invent an earlier
+            # locator. Only a path actually delivered in this request is eligible.
+            delivered_rows = actual_input.get("selected_material_navigation", [])
+            navigation_rows = tuple(row for row in navigation_rows if row in delivered_rows)
         response_ref = ResourceVersionRef(
             _stable_id("resource", "delegated-child-response",
                        prepared.attempt.attempt_ref.version_id),
@@ -763,6 +871,7 @@ class DelegationExecutionMixin:
             tool_results = []
             history_tool_messages = []
             result_candidate_ref = None
+            validated = []
             for tool_call in observed.tool_calls:
                 validation = validate_agent_tool_observation(
                     loop_id=loop.loop_id,
@@ -770,14 +879,54 @@ class DelegationExecutionMixin:
                     expected_revision=loop.revision,
                     observation=tool_call,
                     tool_argument_schemas=child_schemas)
+                member = None
+                if leaf_policy is not None and isinstance(validation, ValidatedAgentToolAction):
+                    member = delegated_selected.managed_member(self, context, prepared, tool_call, validation)
+                validated.append((tool_call,validation,member))
+            managed_outcomes = {}
+            for index, (tool_call, validation, member) in enumerate(validated):
                 refs = ()
                 metadata = None
+                message_result = None
                 if isinstance(validation, AgentToolSyntaxError):
                     result = {
                         "kind": "delegated_tool_error/v1",
                         "code": validation.code,
                         "detail": validation.detail}
                     status = "rejected"
+                elif member is not None:
+                    if member.call.ordinal not in managed_outcomes:
+                        policy = self._managed_scheduler_scope(execution, loop)
+                        group = [member]
+                        # The original policy decides whether mixed independent
+                        # managed reads may group. A managed-only batch can
+                        # use the same existing scheduler's normal concurrency.
+                        if policy is not None and (policy.mixed_independent_managed_reads
+                                or all(m is not None for _,_,m in validated)):
+                            for _,_,later in validated[index+1:]:
+                                if later is None:
+                                    break
+                                group.append(later)
+                        group = tuple(group)
+                        batch = yield group
+                        block = delegated_selected.blocked_batch(self, execution, loop, prepared, group, batch)
+                        if block is not None:
+                            return (block, loop)
+                        if batch.cancelled:
+                            return delegated_selected.LeafInterrupted()
+                        managed_outcomes.update({o.ordinal:o for o in batch.outcomes})
+                    status, result, message_result = delegated_selected.render_managed_member(
+                        member, managed_outcomes[member.call.ordinal], leaf_policy.context_tool_output_byte_limit)
+                elif leaf_policy is not None:
+                    try:
+                        status, result, message_result = delegated_selected.execute_member(
+                            self, execution, context, loop, prepared, tool_call, validation,
+                            f"{idempotency_key}:tool:{tool_call.tool_call_ordinal}",
+                            leaf_policy.context_tool_output_byte_limit, navigation_rows)
+                    except (ValueError, ResourcePayloadSchemaViolation):
+                        result = {"kind": "delegated_tool_error/v1", "code": "selected_tool_unavailable",
+                                  "detail": "Use an exact selected authorized input or let the parent use its original route."}
+                        status = "rejected"
                 else:
                     if validation.tool_name == "delegate_leaf":
                         raise ResourceIntegrityFault(
@@ -820,10 +969,14 @@ class DelegationExecutionMixin:
                     "raw_arguments": tool_call.raw_arguments,
                     "status": status, "result": result}
                 tool_results.append(exact_result)
+                history_value = result if message_result is None else message_result
+                if leaf_policy is not None:
+                    history_value = delegated_selected.bounded_history_notice(
+                        history_value, leaf_policy.context_tool_output_byte_limit)
                 history_tool_messages.append({
                     "role": "tool",
                     "tool_call_id": tool_call.tool_call_id,
-                    "content": canonical_json(result).decode("utf-8")})
+                    "content": canonical_json(history_value).decode("utf-8")})
             assistant_message = {
                 "role": "assistant",
                 "content": observed.text or "",
@@ -891,7 +1044,10 @@ class DelegationExecutionMixin:
                                 "child_session_id": (
                                     prepared.request.child_session_id),
                                 "local_sequence": (
-                                    prepared.leaf_turn_sequence)}},
+                                    prepared.leaf_turn_sequence),
+                                **({"parent_action_ref": _ref_payload(prepared.request.parent_action_ref),
+                                    "capability_mode": "selected_readonly/v1"}
+                                   if leaf_policy is not None else {})}},
                         input_resource_refs=(response_ref,),
                         intended_boundary="not_applicable"),
                     media_type="application/json",
@@ -959,7 +1115,9 @@ class DelegationExecutionMixin:
 
 import time
 
-from cpn.rpnh.llm_contracts import LLMInputPortFailure
+from cpn.rpnh.llm_contracts import (
+    LLMInputPortFailure, _RegisteredOptionalPreReturnProtocolFailure,
+)
 from cpn.rpnh.response_protocol import LLMResponseProtocolError
 from .compact import ContextPressurePolicy, ContextReductionSettings
 from .models import (
@@ -989,6 +1147,9 @@ def request_delegated_subtask_turn_v1(
                 prepared.prepared_context):
             response_bytes = self._input_port.request_once(attempt)
     except LLMInputPortFailure as caught:
+        if isinstance(caught, _RegisteredOptionalPreReturnProtocolFailure):
+            # Only the actual parent service owns the execution for this leaf.
+            raise
         failure = caught
         response_bytes = None
     disposition = failure.disposition if failure is not None else "success"

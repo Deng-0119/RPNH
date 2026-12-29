@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import stat
 from typing import Any, Mapping
 
 from ._registry import _RegistryCore
@@ -641,6 +644,41 @@ def materialize_reentry_workspaces(
         _materialize_reentry_workspaces_at(core, kernel, checkpoint_ref, db)
 
 
+def _empty_unmaterialized_reentry_workspace(core, allowed_root, root, files):
+    """The already authorized, still-unmaterialized ordinary empty view tree.
+
+    No directory is created, and no existing or nonempty restoration is
+    bypassed. This is local material geometry, never Registry authority.
+    """
+    if type(allowed_root) is not str or allowed_root != "workspace/views":
+        return False
+    if type(files) is not dict or files:
+        return False
+    run_root = Path(os.path.abspath(core.run_dir))
+    workspace = run_root / "workspace"
+    if root != workspace / "views":
+        return False
+    try:
+        if not stat.S_ISDIR(run_root.lstat().st_mode):
+            return False
+    except OSError:
+        return False
+    # The original current run owner and writer lock have already been
+    # established. Only a missing exact component below a real existing
+    # parent qualifies; an existing link, non-directory or unrelated error
+    # must go through the unchanged original restore path.
+    for component in (workspace, root):
+        try:
+            mode = component.lstat().st_mode
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if not stat.S_ISDIR(mode):
+            return False
+    return False
+
+
 def _materialize_reentry_workspaces_at(core, kernel, checkpoint_ref, db):
     _, checkpoint = _registered(core, checkpoint_ref, "marking_checkpoint/v1")
     authorization_payload = checkpoint.get("reentry_authorization_ref")
@@ -670,13 +708,16 @@ def _materialize_reentry_workspaces_at(core, kernel, checkpoint_ref, db):
         if len(roots) != 1 or not all(isinstance(root, str) for root in roots):
             raise ResourceIntegrityFault(
                 "reentry workspace lineage has no unique registered root")
-        root = _resolve_registry_workspace_root(core, next(iter(roots)))
+        allowed_root = next(iter(roots))
+        root = _resolve_registry_workspace_root(core, allowed_root)
         require_workspace_material_available_at(core.event_store, db, core.task_id,
             revision_ref, purpose="checkpoint_reentry")
-        restorations.append((root, _archive_files(core, revision_ref)))
+        restorations.append((allowed_root, root, _archive_files(core, revision_ref)))
     # Check every member before changing any mutable tree.  The original
     # SQLite writer lock remains held until all actual local writes finish.
-    for root, files in restorations:
+    for allowed_root, root, files in restorations:
+        if _empty_unmaterialized_reentry_workspace(core, allowed_root, root, files):
+            continue
         _restore_tree(root, files)
 
 

@@ -7,7 +7,7 @@ import { installWorksetPanel } from './worksets.mjs';
 import { selectorForFrame, checkpointPath, normalizeCheckpointView, tokenResourceRequest, tokenResourcePath, normalizeTokenResourceMetadata } from './checkpoint-view.mjs';
 import { t as tr, messageError, getLanguage, setLanguage, applyLanguage } from './i18n.mjs';
 import { head, referenceText, searchText, firingSummary, stable } from './model.mjs';
-import { DASHBOARD, normalizeFrame, scope, nodePresentation, displayGraph, visibleSelection, TimelineState, isAdjacent } from './dashboard-model.mjs';
+import { DASHBOARD, normalizeFrame, scope, nodePresentation, displayGraph, visibleSelection, TimelineState, isAdjacent, sameLivePairSource, livePairHistoryAction } from './dashboard-model.mjs';
 import { LayoutCache } from './layout.mjs';
 import { createReadRequest, diagnosticTopic, BoundedLayoutEngine } from './viewer-runtime.mjs';
 import { NetRenderer } from './renderer.mjs';
@@ -60,8 +60,11 @@ function setHealth(message, state) { healthMessage = message; $('health').textCo
 applyLanguage(document);
 $('language').value = getLanguage();
 let renderer, layouts, frame, graph, layout, selection = null, firingTarget = null, mode = 'overview', committedMode = 'overview', tab = 'about', controller, timer, playTimer, playing = false, findIndex = -1, renderSerial = 0, dragTimer, playGeneration = 0, historySerial = 0;
-const comparisonOnly=Boolean(JSON.parse($('bootstrap').textContent).comparisonOnly);
-let showResources = JSON.parse($('bootstrap').textContent).showResources, hasDashboard = true, historySupported = false, nextBefore = null, latestHead = null;
+const bootstrap=JSON.parse($('bootstrap').textContent);
+const comparisonOnly=Boolean(bootstrap.comparisonOnly), ordinaryLivePair=bootstrap.ordinaryLivePair===true;
+$('selected-capability-facts-link').hidden = !ordinaryLivePair;
+let pairDisabledScope=null;
+let showResources = bootstrap.showResources, hasDashboard = true, historySupported = false, nextBefore = null, latestHead = null;
 const viewports = new Map();
 let checkpointView = null, checkpointProbe = null, probeSerial = 0, retainedCapture = false, checkpointBusy = false;
 const checkpointReturns = [];
@@ -353,6 +356,7 @@ async function render(previous = null, ticket = timeline.serial, candidate = fra
     const first = !graph || !renderer.snapshot, scopeChanged = previous && scope(previous) !== scope(candidate), oldView = renderer.snapshot?.view_mode ?? graph?.view_mode;
     const resolved = firingTarget ? resolveFiringTarget(candidate, firingTarget) : null;
     if (scopeChanged) {
+        pairDisabledScope=null;
         timeline.resetHistory();
         historySupported = false;
         nextBefore = null;
@@ -466,50 +470,68 @@ function timeControls() {
         $('back-live').setAttribute('aria-pressed','false');
     }
 }
+async function applyHistoryPage(data, before, bound) {
+    if (scope({ source: data.source }) !== bound) {
+        notice(() => tr("运行或网结构已更新。返回实时后重新读取该版本的历史。"));
+        return;
+    }
+    if (!timeline.updatePage(data, before))
+        return;
+    historySupported = true;clearDiagnostic('Registry / checkpoint index');
+    nextBefore = timeline.nextBefore;
+    latestHead = Math.max(latestHead ?? 0, data.source.verified_head_ordinal);
+    timeControls();
+    if (timeline.endReason === 'net_version_boundary') await probeCheckpoint();
+}
+function reportHistoryFailure(error, serial, bound) {
+    if (serial !== historySerial || scope(frame) !== bound || error.name==='AbortError')
+        return;
+    if (error.status === 501 || error.status === 404) {
+        historySupported = false;
+        timeControls();
+    }
+    else {
+        reportProblem(error,'Registry / checkpoint index');
+        setHealth(() => tr("历史索引暂不可读：") + error.message);
+    }
+}
 async function loadHistory(before = null) {
     if (!hasDashboard || !frame || checkpointView || retainedCapture || checkpointBusy)
         return;
     const serial = ++historySerial, bound = scope(frame);
-    historyController?.abort();historyController=new AbortController();
+    historyController?.abort();
+    const selectedController=new AbortController();
+    historyController=selectedController;
     try {
-        const data = await request('/api/v1/history' + (before != null ? `?before=${before}` : ''),historyController.signal);
+        const data = await request('/api/v1/history' + (before != null ? `?before=${before}` : ''),selectedController.signal);
         if (serial !== historySerial || scope(frame) !== bound)
             return;
-        if (scope({ source: data.source }) !== bound) {
-            notice(() => tr("运行或网结构已更新。返回实时后重新读取该版本的历史。"));
-            return;
-        }
-        if (!timeline.updatePage(data, before))
-            return;
-        historySupported = true;clearDiagnostic('Registry / checkpoint index');
-        nextBefore = timeline.nextBefore;
-        latestHead = Math.max(latestHead ?? 0, data.source.verified_head_ordinal);
-        timeControls();
-        if (timeline.endReason === 'net_version_boundary') await probeCheckpoint();
+        await applyHistoryPage(data, before, bound);
     }
     catch (error) {
-        if (serial !== historySerial || scope(frame) !== bound || error.name==='AbortError')
-            return;
-        if (error.status === 501 || error.status === 404) {
-            historySupported = false;
-            timeControls();
-        }
-        else {
-            reportProblem(error,'Registry / checkpoint index');
-            setHealth(() => tr("历史索引暂不可读：") + error.message);
-        }
+        reportHistoryFailure(error, serial, bound);
+    }
+    finally {
+        if (historyController===selectedController) historyController=null;
     }
 }
 function schedule() { clearTimeout(timer);refreshStatus(); if (!document.hidden && !pageSuspended && !comparisonOnly && (!contributionPanel.state.open || contributionPanel.state.follow) && !crossComparison.state.open && !comparisonPanel.state.open && !activity.paused && !managedTools.state.open && !executionNets.state.open && !checkpointView && !retainedCapture && !checkpointBusy && $('auto-refresh').checked)
     timer = setTimeout(async () => { if(document.hidden || pageSuspended)return; if (timeline.mode === 'live')
-        await loadFrame(null, {followContributions: contributionPanel.state.follow});
+        await loadFrame(null, {followContributions: contributionPanel.state.follow, automatic: true});
     else {
         await loadHistory();
         schedule();
     } }, Math.min(30000,2500*2**refreshFailures)); }
-async function loadFrame(cursor, {returning = false, followContributions = false} = {}) {
+async function loadFrame(cursor, {returning = false, followContributions = false, automatic = false} = {}) {
     if (!returning && (checkpointView || retainedCapture || checkpointBusy)) return;
     const strictLive = returning || followContributions;
+    // A currently pending independent history operation stays on its original
+    // path; a paired background request cannot take its place.
+    const usePair = automatic && cursor == null && !strictLive && ordinaryLivePair
+        && hasDashboard && frame && timeline.mode==='live' && !historyController
+        && pairDisabledScope!==scope(frame);
+    const issuedPair = usePair ? {source:frame.source, historySerial:++historySerial} : null;
+    let paired=false, pairPage=null, pairFallback=false;
     if(followContributions && contributionPanel.state.follow) contributionPanel.clearForFollow();
     else contributionPanel.close(false);
     comparisonPanel.close();crossComparison.close();
@@ -525,10 +547,10 @@ async function loadFrame(cursor, {returning = false, followContributions = false
         let value;
         if (hasDashboard || strictLive) {
             try {
-                value = await request('/api/v1/dashboard' + (cursor != null ? `?cursor=${cursor}` : ''), controller.signal);
+                value = await request('/api/v1/dashboard' + (usePair ? '?live_pair=1' : cursor != null ? `?cursor=${cursor}` : ''), controller.signal);
             }
             catch (error) {
-                if (!strictLive && cursor == null && (error.status === 404 || error.status === 501))
+                if (!usePair && !strictLive && cursor == null && (error.status === 404 || error.status === 501))
                     hasDashboard = false;
                 else
                     throw error;
@@ -541,6 +563,19 @@ async function loadFrame(cursor, {returning = false, followContributions = false
         }
         if (!timeline.accepts(ticket))
             return;
+        if (usePair) {
+            if (value?.schema_version === 'rpnh/dashboard_live_pair/v1') {
+                paired=true; pairPage=value.history; value=value.frame;
+            } else if (value?.schema_version === DASHBOARD) {
+                // The original frame fit its own budget; only the old history
+                // read may follow. This is not a successful combined read.
+                pairFallback=true;
+            } else {
+                throw messageError('实时读取没有返回正式看板；未切换位置');
+            }
+            if (value?.schema_version !== DASHBOARD)
+                throw messageError('实时读取没有返回正式看板；未切换位置');
+        }
         if (cursor == null && value == null)
             throw messageError('当前没有可用的实时观察');
         if (strictLive && value?.schema_version !== DASHBOARD)
@@ -588,14 +623,33 @@ async function loadFrame(cursor, {returning = false, followContributions = false
         refreshFailures=0;if(['viewer / current observation','viewer / ELK layout'].includes(window.rpnhViewerDiagnostic?.component))window.rpnhViewerDiagnostic=null;window.rpnhViewerHelp?.update();
         const observedAt = new Date();
         setHealth(() => tr("{0} · {1} · 布局 {2} 次", cursor == null ? tr("实时观察") : tr("历史查看"), observedAt.toLocaleTimeString(getLanguage()), layouts.runs), 'ok');
-        if (cursor == null)
-            await loadHistory();
+        if (cursor == null) {
+            if (!issuedPair) await loadHistory();
+            else {
+                if (pairFallback) pairDisabledScope=scope(frame);
+                const action=livePairHistoryAction(issuedPair, frame, historySerial, paired);
+                if (action==='standalone') await loadHistory();
+                else if (action==='pair') {
+                    const bound=scope(frame);
+                    try {
+                        if (!sameLivePairSource(frame, pairPage))
+                            throw messageError("历史索引格式无效");
+                        await applyHistoryPage(pairPage, null, bound);
+                    } catch (error) {
+                        reportHistoryFailure(error, issuedPair.historySerial, bound);
+                    }
+                }
+            }
+        }
         else if (timeline.endReason === 'net_version_boundary')
             await probeCheckpoint();
     }
     catch (error) {
         if (!timeline.accepts(ticket) || error.name === 'AbortError')
             return;
+        // Do not reinterpret a failed optional pair as an unsupported
+        // dashboard, retry this tick, or discard the last valid frame.
+        if (issuedPair) pairDisabledScope=scope({source:issuedPair.source});
         if(strictLive && error.status === 403) contributionPanel.revokeAccess();
         else if(followContributions) contributionPanel.failFollow();
         refreshFailures=Math.min(4,refreshFailures+1);reportProblem(error);

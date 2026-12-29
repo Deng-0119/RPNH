@@ -6,6 +6,8 @@ inventory of arbitrary application archives. No paths are scanned or deleted.
 """
 from __future__ import annotations
 
+from .registry._event_store.catalog_command_storage import load_command_row
+
 import json
 
 from .file_execution_net import FILE_MATERIALIZATION_NET, WORKSPACE_FINALIZATION_NET
@@ -122,7 +124,7 @@ def _current_workspace(cut, lineage_id):
     if (row is None or transaction is None or transaction["status"] != "committed"
             or row["transaction_id"] != head["transaction_id"]):
         _fail("current workspace head differs from its exact publication transaction")
-    material = json.loads(transaction["command_json"])
+    material = load_command_row(transaction)
     roots = cut.db.execute("SELECT * FROM firing_publications WHERE state='PUBLISHED' "
         "AND published_transaction_id=? AND workspace_lineage_id=? AND workspace_revision_version_id=?",
         (head["transaction_id"], lineage_id, ref["version_id"])).fetchall()

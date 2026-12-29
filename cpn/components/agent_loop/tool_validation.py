@@ -133,7 +133,27 @@ def _decode_unique_object(raw: str) -> dict[str, Any]:
     try:
         value = json.loads(raw, object_pairs_hook=_unique_object_pairs)
     except json.JSONDecodeError as exc:
-        raise ValueError("arguments are not one JSON document") from exc
+        categories = (
+            ("Unterminated string", "unterminated string"),
+            ("Invalid control character", "invalid control character"),
+            ("Invalid \\escape", "invalid escape"),
+            ("Invalid \\u", "invalid unicode escape"),
+            ("Extra data", "extra JSON data"),
+            ("Expecting property name", "expected object property"),
+            ("Expecting ':' delimiter", "expected colon"),
+            ("Expecting ',' delimiter", "expected comma"),
+            ("Expecting value", "expected JSON value"),
+        )
+        reason = next(
+            (category for prefix, category in categories
+             if exc.msg.startswith(prefix)),
+            "invalid JSON syntax",
+        )
+        raise ValueError(
+            f"arguments are not one JSON document ({reason}; "
+            f"parser line {exc.lineno}, column {exc.colno}). "
+            "Supply one complete JSON object."
+        ) from exc
     if not isinstance(value, dict):
         raise TypeError("arguments must be one JSON object")
     return value

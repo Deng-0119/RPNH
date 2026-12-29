@@ -33,6 +33,98 @@ from .worker_runtime import (
 )
 
 
+def _control_secondary(primary: BaseException, label: str, action) -> None:
+    """Keep an actual publication error when closing its own resources fails."""
+    try:
+        action()
+    except BaseException as secondary:
+        primary.add_note(f"secondary {label}: {type(secondary).__name__}")
+
+
+def _sync_control_directory(path: Path) -> None:
+    # Same file/dir barrier as the existing managed-install primitive; here
+    # called only for the selected ordinary control path on its durable FS.
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    except BaseException as primary:
+        _control_secondary(primary, "directory close", lambda: os.close(fd))
+        raise
+    os.close(fd)
+
+
+def _write_control_stream(stream, content: str) -> None:
+    try:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    except BaseException as primary:
+        _control_secondary(primary, "control stream close", stream.close)
+        raise
+    stream.close()
+
+
+def _mkdir_control_path(path: Path, parents: set[Path]) -> None:
+    # Follow only the original requested mkdir chain. The deployment supplies
+    # a genuinely durable existing ancestor; existence is not a durability
+    # certificate for a selected entry, including another creator's entry.
+    try:
+        path.mkdir(exist_ok=True)
+    except FileNotFoundError:
+        _mkdir_control_path(path.parent, parents)
+        path.mkdir(exist_ok=True)
+    parents.add(path.parent)
+
+
+def _sync_control_parents(parents: set[Path]) -> None:
+    # Every needed directory entry once for this creation phase, leaf first;
+    # no tree enumeration, no run_dir initialization or old-object fsync.
+    for parent in sorted(parents, key=lambda item: (-len(item.parts), str(item))):
+        _sync_control_directory(parent)
+
+
+def _publish_control_spec(path: Path, content: str, *,
+                          private_prefix: str | None,
+                          existing: bool) -> None:
+    if private_prefix is None and existing:
+        # The old ordinary direct update retains the original file inode,
+        # owner and mode. Do not turn that legacy path into a replacement or
+        # claim atomic legacy publication; sync only this actual new write.
+        _write_control_stream(path.open("w", encoding="utf-8"), content)
+        _sync_control_directory(path.parent)
+        return
+    if private_prefix is not None:
+        from tempfile import NamedTemporaryFile
+        stream = NamedTemporaryFile(mode="w", encoding="utf-8",
+                                    prefix=private_prefix, dir=path.parent,
+                                    delete=False)
+        pending = Path(stream.name)
+    else:
+        # Fresh ordinary spec keeps the original ordinary open/umask mode.
+        # This staging name is not a final task document.
+        pending = path.parent / ("." + path.name + "-" + uuid4().hex + ".tmp")
+        stream = pending.open("x", encoding="utf-8")
+    try:
+        _write_control_stream(stream, content)
+        os.replace(pending, path)
+        _sync_control_directory(path.parent)
+    except BaseException as primary:
+        # Never remove the formal name if replacement is observable but its
+        # directory barrier failed. Only this call's own staging name.
+        _control_secondary(primary, "control staging cleanup",
+                           lambda: pending.unlink(missing_ok=True))
+        raise
+
+
+def _publish_control_manifest(path: Path, content: str) -> None:
+    # Preserve the original manifest staging name, ordinary open mode and
+    # replacement semantics (including a historical .tmp left on failure).
+    temporary = path.with_suffix(".json.tmp")
+    _write_control_stream(temporary.open("w", encoding="utf-8"), content)
+    os.replace(temporary, path)
+    _sync_control_directory(path.parent)
+
+
 @dataclass(slots=True)
 class TaskHandle:
     """Session-local handle; Registry and process projections remain separate."""
@@ -53,6 +145,8 @@ class TaskHandle:
     worker_runtime: Mapping[str, Any] | None = None
     manifest_required: bool = False
     spec_observation: tuple[int, int, int, int, int] | None = None
+    selected_route_peer_resume: bool = False
+    direct_user_entry: bool = False
 
 
 def _process_start_ticks(pid: int) -> int | None:
@@ -252,7 +346,8 @@ def _read_task_record(root: Path, path: Path, *, cached: TaskHandle | None = Non
         version = value.get("schema_version")
         common = {"schema_version", "task_id", "kind", "pid", "launch_state",
                   "launch_mode", "resume_checkpoint_version_id", "reopen_command_id",
-                  "reopen_reason", "launch_runtime", "worker_runtime"}
+                  "reopen_reason", "launch_runtime", "worker_runtime",
+                  "selected_route_peer_resume", "direct_user_entry"}
         if version in {"rpnh/task_handle/v2", "rpnh/task_handle/v3"}:
             path_fields = {"spec_relative_path", "run_relative_path",
                            "socket_relative_path", "log_relative_path"}
@@ -295,6 +390,15 @@ def _read_task_record(root: Path, path: Path, *, cached: TaskHandle | None = Non
                 or ((launch_mode == "reopen") != all(item is not None for item in reopen_values))
                 or (launch_mode != "reopen" and any(item is not None for item in reopen_values))):
             raise ValueError("task manifest launch lifecycle is invalid")
+        peer_resume = "selected_route_peer_resume" in value
+        if peer_resume and (value["selected_route_peer_resume"] is not True
+                            or (launch_state, launch_mode) != ("pending", "resume")):
+            raise ValueError("selected route peer option requires a pending ordinary resume")
+        direct_entry = "direct_user_entry" in value
+        if direct_entry:
+            from .ordinary_user_entry import eligible_direct_spec
+            if value["direct_user_entry"] is not True or not eligible_direct_spec(spec):
+                raise ValueError("direct user entry differs from its declared ordinary Worker")
         runtime = {key: (None if value.get(key) is None else validate_worker_runtime(value[key]))
                    for key in ("launch_runtime", "worker_runtime")}
         if launch_state == "pending" and (
@@ -308,7 +412,8 @@ def _read_task_record(root: Path, path: Path, *, cached: TaskHandle | None = Non
             launch_mode=launch_mode, resume_checkpoint_version_id=reopen_values[0],
             reopen_command_id=reopen_values[1], reopen_reason=reopen_values[2],
             launch_runtime=runtime["launch_runtime"], worker_runtime=runtime["worker_runtime"],
-            manifest_required=True, spec_observation=spec_observation)
+            manifest_required=True, spec_observation=spec_observation,
+            selected_route_peer_resume=peer_resume, direct_user_entry=direct_entry)
         if (handle.kind != spec.kind or handle.run_dir != spec.run_dir.resolve()
                 or handle.socket_path != (spec.owner_socket_path if spec.owner_socket_path is not None
                                           else handle.run_dir / "owner.sock")):
@@ -330,6 +435,20 @@ def inspect_task_inventory(root: Path) -> TaskInventory:
         handles.append(handle)
         files.extend(observed_files)
     return TaskInventory(root, tuple(handles), tuple(files), paths)
+
+
+def _worker_spec_content(spec: AgentTaskSpec, document_root: Path) -> str:
+    """The exact UTF-8 content of the private Worker spec, before file or launch."""
+    content = json.dumps(spec.as_worker_document(document_root=document_root),
+                         ensure_ascii=False, indent=2) + "\n"
+    if spec.selected_text_inputs or spec.selected_reuse_ingress is not None:
+        from .ordinary_selected_files import SELECTED_TEXT_BYTE_LIMIT
+        if len(content.encode("utf-8")) > SELECTED_TEXT_BYTE_LIMIT:
+            raise ValueError(
+                "selected local text worker spec exceeds controller read limit"
+                if spec.selected_text_inputs else
+                "selected workflow ingress worker spec exceeds controller read limit")
+    return content
 
 
 class TaskControl:
@@ -372,28 +491,18 @@ class TaskControl:
         handle.socket_path = socket_path
         self._write_spec(handle)
 
-    def _write_spec(self, handle: TaskHandle) -> Path:
+    def _write_spec(self, handle: TaskHandle, *, _selected_content: str | None = None) -> Path:
         spec_path = self.root / "specs" / f"{handle.task_id}.json"
-        content = json.dumps(handle.spec.as_worker_document(
-            document_root=spec_path.parent), ensure_ascii=False, indent=2) + "\n"
-        if handle.spec.selected_skill_text is None:
-            spec_path.write_text(content, encoding="utf-8")
-        else:
-            # The existing private launch spec is the exact-byte Worker
-            # handoff. Keep its selected body outside public task projections,
-            # and never expose it in a world-readable temporary file.
-            from tempfile import NamedTemporaryFile
-            pending = None
-            try:
-                with NamedTemporaryFile(mode="w", encoding="utf-8",
-                        prefix=".selected-skill-", dir=spec_path.parent,
-                        delete=False) as stream:
-                    pending = Path(stream.name)
-                    stream.write(content)
-                os.replace(pending, spec_path)
-            finally:
-                if pending is not None:
-                    pending.unlink(missing_ok=True)
+        content = (_worker_spec_content(handle.spec, spec_path.parent)
+                   if _selected_content is None else _selected_content)
+        prefix = (".selected-text-" if handle.spec.selected_text_inputs
+                  else ".selected-skill-" if handle.spec.selected_skill_text is not None
+                  else ".selected-workflow-ingress-" if handle.spec.selected_reuse_ingress is not None
+                  else None)
+        _publish_control_spec(spec_path, content, private_prefix=prefix,
+                              existing=(prefix is None and
+                                        (handle.spec_observation is not None
+                                         or spec_path.exists())))
         handle.spec_observation = _task_file_observation(spec_path)
         return spec_path
 
@@ -424,7 +533,9 @@ class TaskControl:
                   or not isinstance(process_start_ticks, int)
                   or process_start_ticks < 0):
                 raise ValueError("active task manifest requires exact process identity")
-        self._manifest_root.mkdir(parents=True, exist_ok=True)
+        parents: set[Path] = set()
+        _mkdir_control_path(self._manifest_root, parents)
+        _sync_control_parents(parents)
         value = {
             "schema_version": ("rpnh/task_handle/v3" if process_identity is not None
                                else "rpnh/task_handle/v2"),
@@ -450,15 +561,16 @@ class TaskControl:
             "launch_runtime": handle.launch_runtime,
             "worker_runtime": handle.worker_runtime,
         }
+        if handle.selected_route_peer_resume and (launch_state, launch_mode) == ("pending", "resume"):
+            value["selected_route_peer_resume"] = True
+        if handle.direct_user_entry:
+            value["direct_user_entry"] = True
         if process_identity is not None:
             value.pop("process_start_ticks")
             value["process_identity"] = process_identity
         path = self._manifest_root / f"{handle.task_id}.json"
-        temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(value, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
-        os.replace(temporary, path)
+        _publish_control_manifest(
+            path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
         handle.launch_state = launch_state
         handle.launch_mode = launch_mode
         handle.manifest_required = True
@@ -473,11 +585,12 @@ class TaskControl:
             raise TaskAdmissionError(f"task manifest cannot be refreshed: {path}: {exc}") from exc
         if (observed.task_id != handle.task_id or observed.kind != handle.kind
                 or observed.run_dir != handle.run_dir or observed.socket_path != handle.socket_path
-                or observed.log_path != handle.log_path or observed.spec != handle.spec):
+                or observed.log_path != handle.log_path or observed.spec != handle.spec
+                or observed.direct_user_entry != handle.direct_user_entry):
             raise TaskAdmissionError(f"task manifest source/spec binding changed: {path}")
         for field in ("launch_state", "launch_mode", "resume_checkpoint_version_id",
                       "reopen_command_id", "reopen_reason", "launch_runtime", "worker_runtime",
-                      "spec_observation"):
+                      "spec_observation", "selected_route_peer_resume"):
             setattr(handle, field, getattr(observed, field))
         if observed.launch_state == "active":
             current_pid = getattr(handle.process, "pid", None)
@@ -525,8 +638,8 @@ class TaskControl:
                 self._write_manifest(
                     handle, launch_state="pending",
                     launch_mode=handle.launch_mode)
-            except Exception:
-                launch_lock.close()
+            except Exception as primary:
+                _control_secondary(primary, "launch lock close", launch_lock.close)
                 raise
             handle.process = self._spawn(
                 handle.task_id, spec_path, handle.log_path,
@@ -599,9 +712,15 @@ class TaskControl:
         if spec.managed_accounts is not None and spec.managed_account_provider is None:
             raise ValueError("account task workers require an explicitly installed account provider")
 
-    def start(self, spec: AgentTaskSpec) -> TaskHandle:
+    def start(self, spec: AgentTaskSpec, *, _direct_user_entry: bool = False) -> TaskHandle:
         if not isinstance(spec, AgentTaskSpec):
             raise TypeError("TaskControl.start requires AgentTaskSpec")
+        if type(_direct_user_entry) is not bool:
+            raise ValueError("explicit direct entry requires bool")
+        if _direct_user_entry:
+            from .ordinary_user_entry import eligible_direct_spec
+            if not eligible_direct_spec(spec):
+                raise ValueError("explicit direct entry requires one ordinary Worker")
         self._require_worker_account_provider(spec)
         inventory = inspect_task_inventory(self.root)
         inventory.require_write_compatible()
@@ -609,13 +728,23 @@ class TaskControl:
         task_id = "task-" + uuid4().hex[:12]
         specs = self.root / "specs"
         logs = self.root / "logs"
-        specs.mkdir(parents=True, exist_ok=True)
-        logs.mkdir(parents=True, exist_ok=True)
+        parents: set[Path] = {self.root.parent}
+        _mkdir_control_path(specs, parents)
+        _mkdir_control_path(logs, parents)
+        _sync_control_parents(parents)
         spec_path = specs / f"{task_id}.json"
         log_path = logs / f"{task_id}.log"
         run_dir = spec.run_dir.resolve()
         socket_path = self._owner_socket_path(task_id, run_dir)
         spec = replace(spec, owner_socket_path=socket_path)
+        # Explicit selected-text and selected-workflow ingress paths share the
+        # existing exact recovery-size precondition. Reject deterministic
+        # overflow before enrollment without changing other launch failure order,
+        # and publish this single serialized body after final socket selection.
+        selected_content = (_worker_spec_content(spec, spec_path.parent)
+                            if (_direct_user_entry or spec.selected_text_inputs
+                                or spec.selected_reuse_ingress is not None)
+                            else None)
         handle = TaskHandle(
             task_id=task_id,
             kind=spec.kind,
@@ -629,9 +758,13 @@ class TaskControl:
             resume_checkpoint_version_id=None,
             reopen_command_id=None,
             reopen_reason=None,
+            direct_user_entry=_direct_user_entry,
         )
         self._tasks[task_id] = handle
-        self._write_spec(handle)
+        if selected_content is None:
+            self._write_spec(handle)
+        else:
+            self._write_spec(handle, _selected_content=selected_content)
         # The durable intent precedes process creation.  The worker changes it
         # to active only after winning the per-task launch lock, before any
         # Registry/provider work.
@@ -642,8 +775,8 @@ class TaskControl:
         try:
             self._write_manifest(
                 handle, launch_state="pending", launch_mode="fresh")
-        except Exception:
-            launch_lock.close()
+        except Exception as primary:
+            _control_secondary(primary, "launch lock close", launch_lock.close)
             raise
         handle.process = self._spawn(
             task_id, spec_path, log_path, resume=False,
@@ -660,6 +793,35 @@ class TaskControl:
             raise ValueError(f"unknown task: {task_id}") from exc
         self._refresh_handle_process(handle)
         return handle
+
+    def _independent_launch_identity_handles(
+            self, inventory: TaskInventory,
+    ) -> tuple[TaskHandle, ...]:
+        """Use the already admitted original inventory for one independent launch.
+
+        Only launch identity is needed here, not every child's current
+        Registry, owner channel or terminal body.  The original inventory
+        admission and pending compensation precede this call.  Refresh each
+        original handle through get(), since pending compensation may have
+        updated its actual manifest.  Do not infer missing identities.
+        """
+        if (not isinstance(inventory, TaskInventory)
+                or inventory.root != self.root):
+            raise TaskAdmissionError("selected task identity inventory differs")
+        admitted = {handle.task_id: handle for handle in inventory.handles}
+        if (len(admitted) != len(inventory.handles)
+                or set(admitted) != set(self._tasks)):
+            raise TaskAdmissionError("current task identity inventory differs")
+        handles = []
+        for task_id in self._tasks:
+            handle = self.get(task_id)
+            prior = admitted[task_id]
+            if (not handle.manifest_required
+                    or (handle.task_id, handle.kind, handle.run_dir) != (
+                        prior.task_id, prior.kind, prior.run_dir)):
+                raise TaskAdmissionError("selected task launch identity differs")
+            handles.append(handle)
+        return tuple(handles)
 
     def list(self) -> tuple[dict[str, Any], ...]:
         return tuple(self.status(task_id) for task_id in self._tasks)
@@ -714,6 +876,17 @@ class TaskControl:
                 }
             except (OSError, RuntimeError, ValueError) as exc:
                 result["control_error"] = str(exc)
+                # A transport interruption cannot invalidate the authorized cut
+                # already read in this call. It is not a live Owner snapshot.
+                if isinstance(exc, (ConnectionResetError, TimeoutError)):
+                    if registry_status is not None:
+                        result["registry"] = registry_status
+                    result["status_observation"] = {
+                        "owner_snapshot": "unavailable",
+                        "registry_basis": ("same_call_prior_read"
+                                           if registry_status is not None
+                                           else "unavailable"),
+                    }
         elif (handle.run_dir / ".registry_v1" / "registry.sqlite3").is_file():
             try:
                 result["registry"] = (
@@ -797,6 +970,7 @@ class TaskControl:
 
     def message(
             self, task_id: str, body: str, *, target: str | None = None,
+            command_id: str | None = None,
     ) -> Mapping[str, Any]:
         handle = self.get(task_id)
         require_worker_interoperability(handle.worker_runtime, label=f"task {task_id}")
@@ -807,7 +981,71 @@ class TaskControl:
                 raise ValueError(
                     "workflow message requires an explicit TARGET transition")
             target = handle.spec.stages[0].stage_id + ".run"
-        return ControlClient(str(handle.socket_path)).message(target, body)
+        client = ControlClient(str(handle.socket_path))
+        if command_id is None:
+            return client.message(target, body)
+        return client.message(target, body, command_id=command_id)
+
+    def _selected_message_handle(self, task_id, session):
+        from .stable_frontend_messages import session_literal
+        handle = self.get(task_id)
+        if handle.spec.stable_message_session != session_literal(session):
+            raise ValueError("selected message Worker does not belong to this frontend session")
+        require_worker_interoperability(handle.worker_runtime, label=f"task {task_id}")
+        return handle
+
+    def _selected_message_client(self, task_id, session):
+        handle = self._selected_message_handle(task_id, session)
+        if not self._channel_ready(handle.socket_path):
+            raise RuntimeError("selected original task owner channel is unavailable")
+        return handle, ControlClient(str(handle.socket_path))
+
+    @staticmethod
+    def _selected_message_target(handle, target):
+        if target is None:
+            if handle.kind == "workflow":
+                raise ValueError("workflow message requires an explicit TARGET transition")
+            return handle.spec.stages[0].stage_id + ".run"
+        return target
+
+    def prepare_selected_message(self, task_id, *, session, request_id):
+        from .stable_frontend_messages import request_literal
+        handle, client = self._selected_message_client(task_id, session)
+        reply = client.request("stable_message_prepare", {"session": session,
+                    "request_id": request_literal(request_id)})
+        if reply["status"] != "PREPARED" or reply["result"]["status"] != "PREPARED":
+            raise RuntimeError("selected original message preparation unavailable")
+        return reply["result"]
+
+    def selected_message(self, task_id, body, *, session, request_id,
+                         reference, target=None):
+        from .stable_frontend_messages import native_message_id, _reference_shape
+        handle, client = self._selected_message_client(task_id, session)
+        reference = _reference_shape(reference)
+        if reference["session"] != session or reference["request_id"] != request_id:
+            raise ValueError("message reference differs from this actual request")
+        return client.request("stable_message_submit",
+            {"reference": reference, "target": self._selected_message_target(handle, target),
+             "body": body}, command_id=native_message_id(session, request_id))
+
+    def selected_message_receipt(self, task_id, body, *, session, reference, target=None):
+        from .stable_frontend_messages import _reference_shape, independent_receipt
+        handle = self._selected_message_handle(task_id, session)
+        reference = _reference_shape(reference)
+        if reference["session"] != session:
+            raise ValueError("message reference differs from this current frontend")
+        target = self._selected_message_target(handle, target)
+        if self._channel_ready(handle.socket_path):
+            # Do not fall back/retry if an actual live socket request fails.
+            return ControlClient(str(handle.socket_path)).request("stable_message_receipt",
+                {"reference": reference, "target": target, "body": body})
+        # The owner channel may have normally ended. Same owned task, original
+        # typed reference and actual read-only source; never recreate an owner.
+        core = _RegistryCore(handle.run_dir, create=False, read_only=True,
+                             catalog=agent_task_catalog())
+        result = independent_receipt(core, reference, target=target, body=body)
+        return {"status": result["status"], "result": result,
+                "observation": "selected_local_read_only_source"}
 
     def stop(
             self, task_id: str, *, startup_safe: bool = False,
@@ -854,8 +1092,10 @@ class TaskControl:
             "checkpoints": [_ref_payload(ref) for ref in refs],
         }
 
-    def resume(self, task_id: str) -> dict[str, Any]:
-        """Resume the task's current owner-stopped checkpoint."""
+    def resume(self, task_id: str, *, selected_route_peers: bool = False) -> dict[str, Any]:
+        """Resume the current owner-stopped checkpoint; exact route peers are opt-in."""
+        if type(selected_route_peers) is not bool:
+            raise TypeError("selected_route_peers must be a boolean")
         handle = self.get(task_id)
         if handle.process.poll() is None:
             return {"task_id": task_id, "status": "ALREADY_RUNNING"}
@@ -879,10 +1119,11 @@ class TaskControl:
             handle.resume_checkpoint_version_id = None
             handle.reopen_command_id = None
             handle.reopen_reason = None
+            handle.selected_route_peer_resume = selected_route_peers
             self._write_manifest(
                 handle, launch_state="pending", launch_mode="resume")
-        except Exception:
-            launch_lock.close()
+        except Exception as primary:
+            _control_secondary(primary, "launch lock close", launch_lock.close)
             raise
         handle.process = self._spawn(
             task_id, spec_path, handle.log_path, resume=True,
@@ -960,8 +1201,8 @@ class TaskControl:
             handle.reopen_reason = reason
             self._write_manifest(
                 handle, launch_state="pending", launch_mode="reopen")
-        except Exception:
-            launch_lock.close()
+        except Exception as primary:
+            _control_secondary(primary, "launch lock close", launch_lock.close)
             raise
         handle.process = self._spawn(
             task_id, spec_path, handle.log_path, resume=False,
@@ -982,12 +1223,14 @@ class TaskControl:
             handle.run_dir, catalog=agent_task_catalog())
 
 
-def claim_task_worker_launch(
+def _claim_task_worker_launch(
         spec_path: Path, spec: AgentTaskSpec, *, resume: bool,
         checkpoint_version_id: str | None = None,
         reopen_command_id: str | None = None,
         reopen_reason: str | None = None,
         inherited_lock_fd: int | None = None,
+        _consume_selected_route_peers: bool = False,
+        _consume_direct_user_entry: bool = False,
 ):
     """Acquire this task's durable launch identity before executing it.
 
@@ -1036,6 +1279,14 @@ def claim_task_worker_launch(
                 or record.reopen_command_id != reopen_command_id
                 or record.reopen_reason != reopen_reason):
             raise ValueError("task worker launch differs from durable intent")
+        if record.selected_route_peer_resume:
+            if _consume_selected_route_peers is not True:
+                raise ValueError("selected route peer resume requires the private worker launch claim")
+            if inherited_lock_fd is None:
+                raise ValueError("selected route peer resume needs the original controller launch claim")
+        if record.direct_user_entry and (_consume_direct_user_entry is not True
+                or inherited_lock_fd is None):
+            raise ValueError("direct human entry needs the private original controller Worker claim")
         # Direct task_worker entry must obey the same unknown-pending gate as
         # parent recovery. Old stopped tasks may still be explicitly resumed;
         # an unqualified durable pending intent is never silently rebound here.
@@ -1067,16 +1318,35 @@ def claim_task_worker_launch(
             value.pop("process_start_ticks", None)
             value["process_identity"] = validate_process_identity(identity)
         value["launch_state"] = "active"
+        # Only the explicit private worker claim consumes the pending option.
+        value.pop("selected_route_peer_resume", None)
         value["worker_runtime"] = actual_runtime
-        temporary = manifest_path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(value, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
-        os.replace(temporary, manifest_path)
-        return lock
-    except Exception:
-        lock.close()
+        _publish_control_manifest(
+            manifest_path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+        if _consume_direct_user_entry:
+            return lock, record.selected_route_peer_resume, record.direct_user_entry
+        return lock, record.selected_route_peer_resume
+    except Exception as primary:
+        _control_secondary(primary, "worker claim lock close", lock.close)
         raise
+
+
+def claim_task_worker_launch(
+        spec_path: Path, spec: AgentTaskSpec, *, resume: bool,
+        checkpoint_version_id: str | None = None,
+        reopen_command_id: str | None = None,
+        reopen_reason: str | None = None,
+        inherited_lock_fd: int | None = None,
+):
+    """Return the original task launch lease, or None when already owned.
+
+    This public lease-only entry must not consume the private resume option.
+    """
+    claim = _claim_task_worker_launch(
+        spec_path, spec, resume=resume, checkpoint_version_id=checkpoint_version_id,
+        reopen_command_id=reopen_command_id, reopen_reason=reopen_reason,
+        inherited_lock_fd=inherited_lock_fd)
+    return None if claim is None else claim[0]
 
 
 __all__ = (

@@ -1,0 +1,51 @@
+{
+  "case_id": "PYMIG-314",
+  "title": "Internal document conversion service migration review (CPython 3.12 to 3.14)",
+  "source_scope": "Four public exact version sources; material input only; no private project credentials or deployment",
+  "sources": [
+    {
+      "local_name": "futures-3.12.0.rst",
+      "ref": "v3.12.0",
+      "path": "Doc/library/concurrent.futures.rst",
+      "bytes": 22912,
+      "url": "https://raw.githubusercontent.com/python/cpython/v3.12.0/Doc/library/concurrent.futures.rst",
+      "browser": "https://github.com/python/cpython/blob/v3.12.0/Doc/library/concurrent.futures.rst"
+    },
+    {
+      "local_name": "futures-3.14.0.rst",
+      "ref": "v3.14.0",
+      "path": "Doc/library/concurrent.futures.rst",
+      "bytes": 29385,
+      "url": "https://raw.githubusercontent.com/python/cpython/v3.14.0/Doc/library/concurrent.futures.rst",
+      "browser": "https://github.com/python/cpython/blob/v3.14.0/Doc/library/concurrent.futures.rst"
+    },
+    {
+      "local_name": "multiprocessing-3.14.0.rst",
+      "ref": "v3.14.0",
+      "path": "Doc/library/multiprocessing.rst",
+      "bytes": 118865,
+      "url": "https://raw.githubusercontent.com/python/cpython/v3.14.0/Doc/library/multiprocessing.rst",
+      "browser": "https://github.com/python/cpython/blob/v3.14.0/Doc/library/multiprocessing.rst"
+    },
+    {
+      "local_name": "whatsnew-3.14.0.rst",
+      "ref": "v3.14.0",
+      "path": "Doc/whatsnew/3.14.rst",
+      "bytes": 130236,
+      "url": "https://raw.githubusercontent.com/python/cpython/v3.14.0/Doc/whatsnew/3.14.rst",
+      "browser": "https://github.com/python/cpython/blob/v3.14.0/Doc/whatsnew/3.14.rst"
+    }
+  ],
+  "licenses": [
+    {
+      "ref": "v3.12.0",
+      "url": "https://github.com/python/cpython/blob/v3.12.0/LICENSE",
+      "bytes_actually_obtained": 13936
+    },
+    {
+      "ref": "v3.14.0",
+      "url": "https://github.com/python/cpython/blob/v3.14.0/LICENSE",
+      "bytes_actually_obtained": 13804
+    }
+  ]
+}

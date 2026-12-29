@@ -106,10 +106,67 @@ def read_artifact(endpoint, request):
         'content_base64': base64.b64encode(result['bytes']).decode('ascii')}
 
 
-def _read_scoped_body(endpoint, row):
+def _read_scoped_body(endpoint, row, *, at_cut=None):
     reference = SourceQualifiedResourceRef.from_dict(row['resource_ref'], catalog=endpoint.core.catalog)
-    cut = endpoint.reader.capture_cut(reference.source_id)
+    cut = endpoint.reader.capture_cut(reference.source_id) if at_cut is None else at_cut
     result = endpoint.reader.read_material(resource_ref=reference, at_cut=cut)
     if result['sha256'] != row['sha256'] or result['byte_count'] != row['byte_count']:
         raise RegistryConflict('registered artifact differs from exact settled archive')
     return result
+
+
+def _group_pair(workspace, path):
+    # The new command accepts only the original exact local workspace ref and path.
+    if (type(workspace) is not dict
+            or set(workspace) != {'entity_type', 'logical_id', 'version_id'}
+            or any(type(value) is not str for value in workspace.values())
+            or type(path) is not str):
+        raise ValueError('exact workspace reference and artifact path required')
+    return (workspace['entity_type'], workspace['logical_id'], workspace['version_id'], path)
+
+
+def _read_artifact_group(endpoint, request):
+    """Stock local sole-dispatcher use only; the original archive proof is complete."""
+    checkpoint = request['checkpoint']
+    if (type(checkpoint) is not dict
+            or set(checkpoint) != {'entity_type', 'logical_id', 'version_id'}
+            or any(type(value) is not str for value in checkpoint.values())):
+        raise ValueError('exact checkpoint reference required')
+    selection = request['selection']
+    if type(selection) is not list or not 1 <= len(selection) <= 2048:
+        raise ValueError('select one to 2048 exact settled artifacts')
+    selected = {}
+    for item in selection:
+        if type(item) is not dict or set(item) != {'workspace', 'path'}:
+            raise ValueError('exact workspace and path selection required')
+        key = _group_pair(item['workspace'], item['path'])
+        if key in selected:
+            raise ValueError('duplicate exact artifact selection')
+        selected[key] = None
+    plan = artifact_plan(endpoint)
+    if checkpoint != plan['checkpoint_ref']:
+        raise RegistryConflict('artifact checkpoint changed')
+    for row in plan['files']:
+        ref = row['workspace_revision_ref']
+        key = (ref['entity_type'], ref['logical_id'], ref['version_id'], row['path'])
+        if key in selected:
+            if selected[key] is not None:
+                raise ValueError('exact settled artifact and existing scoped reader required')
+            selected[key] = row
+    if endpoint.reader is None or any(row is None for row in selected.values()):
+        raise ValueError('exact settled artifact and existing scoped reader required')
+    source = endpoint.host._binding['source_id']
+    files = []
+    # The current stock local Owner dispatches this entire request in one frame.
+    # The new cut belongs only to this call; selected body authority stays per read.
+    with endpoint.reader._temporary_cut(source, ordinal=plan['read_cut']) as cut:
+        for row in selected.values():
+            result = _read_scoped_body(endpoint, row, at_cut=cut)
+            files.append({**row, 'content_base64': base64.b64encode(result['bytes']).decode('ascii')})
+        endpoint._authorize(owner=True)
+        if endpoint.owner.snapshot()['checkpoint_ref'] != plan['checkpoint_ref']:
+            raise RegistryConflict('artifact checkpoint changed during read')
+        endpoint.reader.final_recheck((source,))
+    return {'task_ref': plan['task_ref'], 'checkpoint_ref': plan['checkpoint_ref'],
+            'transition_firing_refs': plan['transition_firing_refs'], 'read_cut': plan['read_cut'],
+            'files': files}

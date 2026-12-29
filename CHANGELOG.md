@@ -10,6 +10,12 @@ metadata:
   status: maintained
 ---
 
+## v0.4.0 — ordinary Harness source (2026-12-29)
+
+- Adds ordinary task/session operations, selected execution reports, opt-in prompt/file/workflow reuse, checkpoint continuation, retained read context, mixed-tool effect ordering and selected transport/diagnostic improvements. Optional features retain existing selection and authority boundaries.
+- The [PYMIG-314 example](examples/pymig_314/README.md) preserves the original task, source manifest, and actual first deliverable on the frozen 0.4.0 media: one real local Worker using a subscription bridge (four recorded CLI round trips), actual registered settlement, and independent authorized Reader. Independent business review scored 11/12; one historical CPython warning was omitted. No claim of universal efficiency or full feature coverage.
+- Source synchronization and package distribution are distinct. See the [release list](https://github.com/Deng-0119/RPNH/releases) and [npm versions](https://www.npmjs.com/package/rpnh-bootstrap?activeTab=versions) for actual availability. Use the exact released standard sdist to reproduce the distribution source; the repository retains historical examples and documentation not necessarily in that sdist. Enterprise-platform candidates and later private development versions are not part of this release.
+
 ## v0.2.0
 
 - **Basic: independent Agents and self-authored Skills.** Use `/agent-profile FILE -- PROMPT` to choose a single Worker role and, optionally, one explicit local Skill directory with `SKILL.md`. Tool selections can narrow the existing HOST-approved list; a profile or Skill does not create a grant or select a provider. `/task ID audit` reads the selected task’s terminal and result references without opening the body. It is not business acceptance.

@@ -3,6 +3,8 @@
 Waits and receipts are immutable Registry facts, not a second pending ledger.
 All checks here use the caller's SQLite transaction and registered bytes.
 """
+
+from .catalog_command_storage import load_command_row
 import base64
 import json
 
@@ -202,7 +204,7 @@ def check_accept(store, db, task, action, current, cp, net, compiled):
 
 
 def check_replay(store, db, task, existing, action):
-    recorded = json.loads(existing['command_json']).get('run_input')
+    recorded = load_command_row(existing).get('run_input')
     if recorded is None and action is None:
         return
     if (existing['status'] != 'committed' or action is None

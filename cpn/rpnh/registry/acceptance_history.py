@@ -8,6 +8,8 @@ delivery. Those boundaries remain unimplemented in this offline core.
 """
 from __future__ import annotations
 
+from ._event_store.catalog_command_storage import load_command_row
+
 from dataclasses import dataclass
 import json
 import re
@@ -255,7 +257,7 @@ class _HistoryReads:
         if json.loads(terminals[0]['payload_json']) != {
                 'object_count':len(objects), 'relation_count':len(relations), 'fact_count':len(rows)-1}:
             raise RegistryConflict('history committed batch counts differ')
-        command = json.loads(tx['command_json'])
+        command = load_command_row(tx)
         from .event_store import _transaction_command_material, _ref_json
         material = _transaction_command_material(branch_id=rows[0]['branch_id'],
             task_round_id=rows[0]['task_round_id'], net_instance_id=rows[0]['net_instance_id'],

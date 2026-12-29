@@ -22,6 +22,8 @@ export interface SessionRow {
 export interface Initialization {
   configuration: { default_selection: string; default_reasoning_effort: string | null; profiles: Profile[] }
   session: SessionRow
+  stableMessageTextTransport?: true
+  selectedTextAgent?: true
 }
 export interface Selection { selectionId?: string; reasoningEffort?: string }
 export interface RpcPort {

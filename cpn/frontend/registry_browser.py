@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import re
 import secrets
 from threading import RLock
 from urllib.parse import parse_qs
@@ -16,6 +17,39 @@ MAX_PAGES = 128
 MAX_ITEMS = 3200
 MAX_RETAINED_BYTES = 8 * 1024 * 1024
 MAX_PREVIEW_BYTES = 256 * 1024
+ARTIFACT_SAVE_PURPOSE = 'ordinary-user-local-browser-save'
+
+
+def _browser_save_destination(session, destination):
+    """This presentation option is not a grant. The original HOST verifies
+    the same-UID caller and the Source Owner grants the exact purpose/ref/
+    destination. No ordinary local/ingress grant is relabelled for a browser.
+    """
+    if destination is None:
+        return None
+    from cpn.rpnh.collaboration.registry_read_session import RegistryReadSession
+    caller = getattr(session, '_caller', None)
+    if (type(session) is not RegistryReadSession or type(caller) is not str
+            or re.fullmatch(r'uid:[0-9]+', caller) is None
+            or getattr(session._request, 'purpose', None) != ARTIFACT_SAVE_PURPOSE
+            or type(destination) is not str
+            or re.fullmatch(r'local-browser-save:' + re.escape(caller)
+                            + r':[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', destination) is None):
+        raise ValueError('explicit same-user browser-save grant purpose and destination required')
+    return destination
+
+
+def artifact_filename(ref, media_type):
+    # A safe suggestion, not an invented source pathname. Original versions
+    # are immutable; a different MIME or a raw path never becomes a write path.
+    version = str(ref.ref.resource_version_id).split(':')[-1]
+    if re.fullmatch(r'[A-Za-z0-9_-]{1,96}', version) is None:
+        raise RegistryBrowserError('read_failed')
+    mime = media_type.split(';', 1)[0].strip().lower() if isinstance(media_type, str) else ''
+    suffix = {'text/plain': '.txt', 'text/csv': '.csv', 'application/json': '.json',
+              'application/pdf': '.pdf', 'image/png': '.png', 'image/jpeg': '.jpg',
+              'image/svg+xml': '.svg'}.get(mime, '.bin')
+    return 'artifact-' + version + suffix
 
 
 class RegistryBrowserError(ValueError):
@@ -84,12 +118,67 @@ def _reference(value):
 
 
 class RegistryBrowserProvider:
-    def __init__(self, session, *, lock=None):
+    def __init__(self, session, *, lock=None, artifact_save_destination=None):
         self.session = session
+        self._artifact_save_destination = _browser_save_destination(session, artifact_save_destination)
         self._lock = lock if lock is not None else RLock()
         self._pages = {}
         self._items = {}
         self._retained_bytes = 0
+
+    @property
+    def artifact_save_enabled(self):
+        return self._artifact_save_destination is not None
+
+    def _save_candidate(self, source, entry_type):
+        caps = source.get('capabilities', {})
+        return (self.artifact_save_enabled and entry_type == 'resource_version/v1'
+                and bool(caps.get('material')) and bool(caps.get('export'))
+                and not source.get('body_read_mode'))
+
+    def save_registered_artifact(self, *, handle, transport_max):
+        # One explicitly selected ordinary exact byte delivery, no regeneration.
+        # The old preview and the managed material reader stay independent.
+        from cpn.rpnh.collaboration.references import SourceQualifiedResourceRef
+        from cpn.rpnh.collaboration.registry_read_contracts import RegistryReadSessionError
+        if not self.artifact_save_enabled:
+            raise RegistryBrowserError('unsupported')
+        if type(handle) is not str or re.fullmatch(r'[A-Za-z0-9_-]{1,128}', handle) is None:
+            raise RegistryBrowserError()
+        with self._lock:
+            try:
+                item = self._items.get(handle)
+                if item is None:
+                    raise RegistryBrowserError('stale_observation')
+                ref, cut = item['ref'], item['cut']
+                if type(ref) is not SourceQualifiedResourceRef or item['entry_type'] != 'resource_version/v1':
+                    raise RegistryBrowserError('unsupported')
+                self.session.authorize_export((ref,), destination=self._artifact_save_destination,
+                                              at_cuts={ref.source_id: cut})
+                result = self.session.read_material(
+                    resource_ref=ref, at_cut=cut, representation='bytes',
+                    max_bytes=min(transport_max, self.session.limits.max_response_bytes,
+                                  self.session.limits.max_material_bytes),
+                    include_digest=False)
+                data = result.get('bytes')
+                if (result.get('status') != 'ok' or type(data) is not bytes
+                        or result.get('resource_ref') != ref.to_dict()
+                        or result.get('source_cut') != cut.to_dict()
+                        or result.get('byte_count') != len(data)
+                        or len(data) > transport_max):
+                    raise RegistryBrowserError('read_failed')
+                return {'bytes': data, 'byte_count': len(data), 'entry_ref': ref.to_dict(),
+                        'source_cut': cut.to_dict(),
+                        'filename': artifact_filename(ref, result.get('media_type')),
+                        'media_type': result.get('media_type')}
+            except RegistryReadSessionError as exc:
+                self._clear()
+                if exc.code == 'EXPORT_ACCESS_NOT_GRANTED':
+                    raise RegistryBrowserError('not_disclosed') from exc
+                raise session_error(exc) from exc
+            except Exception:
+                self._clear()
+                raise
 
     def _clear(self):
         self._pages.clear()
@@ -157,6 +246,8 @@ class RegistryBrowserProvider:
                 if 'fields' in value:
                     value['fields'] = fields
                 value.update(current, material_may_be_available=False)
+                if self.artifact_save_enabled and 'artifact_save_candidate' in value:
+                    value['artifact_save_candidate'] = False
 
         project(payload)
         for entry in payload.get('entries', ()):
@@ -211,6 +302,8 @@ class RegistryBrowserProvider:
                 'entry_type': entry_type, 'cut': state['cut']}
             entries.append({'entry_ref': row['entry_ref'], 'fields': row['fields'], 'handle': handle,
                 'material_may_be_available': entry_type == 'resource_version/v1' and bool(source['capabilities'].get('material'))})
+            if self.artifact_save_enabled:
+                entries[-1]['artifact_save_candidate'] = self._save_candidate(source, entry_type)
         next_cursor = None
         if page['continuation'] is not None:
             next_cursor = self._new_page(source_id, entry_type, state['spec'], state['cut'], page['continuation'])
@@ -241,6 +334,8 @@ class RegistryBrowserProvider:
                 projection=tuple(fields[:self.session.limits.max_projection_fields]))
             result.update(fields=record['record'], disclosure=record['disclosure'],
                 material_may_be_available=entry_type == 'resource_version/v1' and bool(source['capabilities'].get('material')))
+            if self.artifact_save_enabled:
+                result['artifact_save_candidate'] = self._save_candidate(source, entry_type)
         else:
             from cpn.rpnh.collaboration.references import SourceQualifiedResourceRef
             if type(ref) is not SourceQualifiedResourceRef:

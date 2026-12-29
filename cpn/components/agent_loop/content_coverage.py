@@ -161,7 +161,14 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
     No supplied coverage_ok/PASS field is consulted. Pure tests of this helper
     are not evidence that the native Success closure invokes it.
     """
+    return _verify_read_coverage(required_sources, verified_snapshot, cutoff=cutoff)
+
+
+def _verify_read_coverage(required_sources, verified_snapshot, *, cutoff, selected=None):
     s = verified_snapshot
+    selected_observation = None if selected is None else {
+        "registered_submission_basis": "not_established", "requested_range": None,
+        "decoded_source_chars": None, "requested_entire_source": None}
     required_sources = _plain(required_sources)
     if any("decoded_sha256" in source for source in required_sources):
         raise ValueError("decoded_sha256 is no longer supported; bind the exact Registry resource_ref instead")
@@ -247,7 +254,8 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
     requests = []
     for call in records:
         c = call["record"]
-        if call["ref"]["entity_type"] != "llm_call_spec/v2" or not owned(call) or not scoped(c):
+        if (call["ref"]["entity_type"] != "llm_call_spec/v2" or not owned(call) or not scoped(c)
+                or (selected is not None and call["ref"] != selected["call_ref"])):
             continue
         linked = [r for r in records if r["ref"]["entity_type"] == "llm_invocation_spec/v1"
                   and owned(r) and scoped(r["record"])
@@ -255,7 +263,8 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
                   and r["record"].get("agent_loop_ref") == c.get("agent_loop_ref")
                   and r["record"].get("turn_sequence") == c.get("turn_sequence")
                   and r["record"].get("invocation_kind") == "normal_turn"]
-        if len(linked) != 1:
+        if (len(linked) != 1 or (selected is not None
+                                and linked[0]["ref"] != selected["invocation_ref"])):
             continue
         ack = acknowledged(c.get("terminal_delivery_ref"), c.get("request_resource_ref"), "llm_prompt")
         if ack is None:
@@ -273,7 +282,11 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
                       and e["producer_invocation_id"] == owner
                       and e["payload"].get("provider_attempt_id") == attempt["ref"]["logical_id"]
                       and e["payload"].get("provider_attempt_ref", attempt["ref"]) == attempt["ref"]]
-            if _submission(ledger) == "submitted":
+            submission_state = _submission(ledger)
+            if selected_observation is not None:
+                selected_observation.setdefault("original_provider_attempt_states", []).append(
+                    {"provider_attempt_ref": attempt["ref"], "state": submission_state})
+            if submission_state == "submitted":
                 observed = [e for e in ledger if e["event_type"] in {
                     "provider_attempt_submission_observed/v1", "provider_attempt_proven_submitted/v1"}]
                 if observed and min(e["ordinal"] for e in observed) >= max(
@@ -281,6 +294,8 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
                     submitted.append((attempt, observed))
         if not submitted:
             continue
+        if selected_observation is not None:
+            selected_observation["registered_submission_basis"] = "submitted_observed"
         recipe = _json(material(c.get("request_resource_ref")))
         if (not isinstance(recipe, Mapping)
                 or recipe.get("schema_version") != "logical_provider_request_recipe/v1"
@@ -289,6 +304,11 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
         requests.append((call, linked[0], submitted, recipe))
 
     errors, evidence = [], []
+    if selected is not None and not requests:
+        # Constructed or unestablished submission is not an invitation to
+        # inspect another request, source or origin response.
+        return {"errors": [{"code": "selected_submitted_request_not_available"}],
+                "evidence": [], "selected_observation": selected_observation}
     for source in required_sources:
         resource_ref = source["resource_ref"]
         raw = material(resource_ref)
@@ -312,6 +332,14 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
             errors.append({"doc_id": source["doc_id"], "code": "source_body_identity_unavailable"})
             continue
         required = source["required_ranges"]
+        if selected is not None:
+            start = selected["offset"]
+            size = selected["size"]
+            interval = {"start": min(start, len(text)), "end_exclusive": min(start + size, len(text)),
+                        "unit": "unicode_codepoint"}
+            required = [interval]
+            selected_observation.update(requested_range=interval, decoded_source_chars=len(text),
+                requested_entire_source=(start == 0 and start + size >= len(text)))
         if not required or any(
                 r.get("unit") != "unicode_codepoint" or type(r.get("start")) is not int
                 or type(r.get("end_exclusive")) is not int
@@ -322,6 +350,7 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
         for action in records:
             a = action["record"]
             if (action["ref"]["entity_type"] != "agent_action/v2" or not owned(action)
+                    or (selected is not None and action["ref"] != selected["action_ref"])
                     or a.get("tool_name") != "read_file" or a.get("state") != "ACTION_APPLIED"
                     or a.get("tool_error_ref") is not None):
                 continue
@@ -425,6 +454,12 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
                         "submission_events": [{k: e[k] for k in ("event_id", "ordinal", "event_type")} for e in observed],
                         "message_index": index, "start": interval[0], "end_exclusive": interval[1],
                         "unit": "unicode_codepoint"})
+        if selected is not None and len({p["message_index"] for p in proofs}) > 1:
+            # A repeated exact body occurrence isn't proof of one occurrence
+            # for this selected action. Attempt observations of one occurrence
+            # are retained independently in the normal case.
+            errors.append({"doc_id": source["doc_id"], "code": "selected_tool_occurrence_ambiguous"})
+            proofs = []
         union = _union((p["start"], p["end_exclusive"]) for p in proofs)
         missing = [r for r in required if not any(lo <= r["start"] and hi >= r["end_exclusive"] for lo, hi in union)]
         if missing:
@@ -438,10 +473,159 @@ def verify_required_read_coverage(required_sources, verified_snapshot, *, cutoff
                 {"start": lo, "end_exclusive": hi, "unit": "unicode_codepoint"} for lo, hi in union],
             "acknowledged_read_actions": len(candidates),
             "submitted_followup_requests": submitted_followup_requests, "proofs": proofs})
-    return _plain({"errors": errors, "evidence": evidence, "cutoff": cutoff,
+    out = {"errors": errors, "evidence": evidence, "cutoff": cutoff,
         "task_id": s.task_id, "invocation_ref": s.invocation_ref,
         "operation_binding_ref": s.operation_binding_ref, "transition_firing_ref": s.transition_firing_ref,
-        "wire": "NOT_CHECKED", "semantic_use": "UNKNOWN"})
+        "wire": "NOT_CHECKED", "semantic_use": "UNKNOWN"}
+    if selected is not None:
+        out["selected_observation"] = selected_observation
+    return _plain(out)
 
 
-__all__ = ["ReadCoverageSnapshot", "collect_read_coverage_snapshot", "verify_required_read_coverage"]
+
+def select_read_inclusion_plan(snapshot, *, action_ref, invocation_ref, cutoff):
+    """Pure selected metadata plan; no body or permission change.
+
+    The trusted snapshot must retain all actual eligible/competing producer
+    metadata in this original invocation, not just the selected action.
+    """
+    s = snapshot
+    if not isinstance(s, ReadCoverageSnapshot) or type(cutoff) is not int or not 0 <= cutoff <= s.head_ordinal:
+        raise TypeError("selected proof requires an original coverage snapshot and cut")
+    rows = [r for r in s.records if r["ordinal"] <= cutoff]
+    by_ref = {_key(r["ref"]): r for r in rows}
+    if len(by_ref) != len(rows):
+        raise ValueError("duplicate exact selected coverage objects")
+    def row(ref):
+        return by_ref.get(_key(ref))
+    def doc(ref):
+        r = row(ref)
+        return r["record"] if r else {}
+    def scoped(data):
+        return (data.get("invocation_ref") == s.invocation_ref
+                and data.get("operation_binding_ref") == s.operation_binding_ref)
+    def owned(r):
+        return r is not None and r["producer_invocation_id"] == s.invocation_ref["logical_id"]
+    def unavailable(reason, **facts):
+        return {"state": "not_established", "reason": reason, **facts}
+    ar = row(action_ref)
+    nr = row(invocation_ref)
+    a, n = doc(action_ref), doc(invocation_ref)
+    if (not owned(ar) or action_ref.get("entity_type") != "agent_action/v2"
+            or a.get("state") != "ACTION_APPLIED" or a.get("tool_name") != "read_file"
+            or a.get("tool_error_ref") is not None):
+        return unavailable("selected_applied_read_action_unavailable")
+    result, args = a.get("result_metadata"), a.get("arguments")
+    if (not isinstance(result, Mapping) or not isinstance(args, Mapping)
+            or result.get("kind") != "registered_file_read/v1"
+            or not isinstance(result.get("resource_ref"), Mapping)
+            or set(result["resource_ref"]) != {"resource_id", "resource_version_id"}
+            or type(a.get("tool_call_id")) is not str
+            or result.get("path") != args.get("path")
+            or _json(a.get("raw_arguments")) != args
+            or not scoped(doc(a.get("agent_loop_ref")))):
+        return unavailable("selected_registered_read_identity_unavailable")
+    source = result["resource_ref"]
+    start, size = args.get("offset_chars", 0), args.get("max_chars", 32768)
+    if (type(start) is not int or type(size) is not int or start < 0 or size < 1
+            or _resource_version(source) not in a.get("result_refs", [])
+            or result.get("use_receipt_ref") not in a.get("result_refs", [])):
+        return unavailable("selected_registered_read_range_or_receipt_unavailable")
+    if (not owned(nr) or invocation_ref.get("entity_type") != "llm_invocation_spec/v1"
+            or not scoped(n) or n.get("invocation_kind") != "normal_turn"
+            or not scoped(doc(n.get("agent_loop_ref")))
+            or n.get("agent_loop_ref", {}).get("logical_id") != a["agent_loop_ref"]["logical_id"]):
+        return unavailable("selected_same_loop_neutral_request_unavailable")
+    request = n.get("request_resource_ref")
+    facts = {"source_ref": source, "request_resource_ref": request,
+             "registered_request_identity": "exact_neutral_record"}
+    if (type(n.get("turn_sequence")) is not int or type(a.get("turn_sequence")) is not int
+            or a["turn_sequence"] >= n["turn_sequence"]
+            or a.get("agent_turn_ref") not in n.get("prior_turn_refs", [])):
+        return unavailable("selected_request_not_a_linked_followup", **facts)
+    calls = [r for r in rows if r["ref"]["entity_type"] == "llm_call_spec/v2" and owned(r)
+             and scoped(r["record"]) and r["record"].get("request_resource_ref") == request
+             and r["record"].get("agent_loop_ref") == n["agent_loop_ref"]
+             and r["record"].get("turn_sequence") == n["turn_sequence"]]
+    if len(calls) != 1:
+        return unavailable("selected_request_call_not_established" if not calls else
+                           "selected_request_call_ambiguous", **facts)
+    call = calls[0]
+    c = call["record"]
+    facts["call_ref"] = call["ref"]
+    turns = [e for e in s.events if e["ordinal"] <= cutoff
+             and e["event_type"] == "agent_turn_recorded/v2"
+             and e["producer_invocation_id"] == s.invocation_ref["logical_id"]
+             and e["payload"].get("agent_loop_id") == a["agent_loop_ref"]["logical_id"]
+             and e["payload"].get("agent_turn_id") == a["agent_turn_ref"]["logical_id"]
+             and e["payload"].get("agent_turn_version_id") == a["agent_turn_ref"]["version_id"]
+             and e["payload"].get("sequence") == a["turn_sequence"]]
+    if len(turns) != 1:
+        return unavailable("selected_origin_turn_not_established", **facts)
+    turn = turns[0]
+    origin = doc(turn["payload"].get("llm_invocation_ref"))
+    origin_calls = [r for r in rows if r["ref"]["entity_type"] == "llm_call_spec/v2" and owned(r)
+                    and scoped(r["record"])
+                    and r["record"].get("request_resource_ref") == origin.get("request_resource_ref")
+                    and r["record"].get("agent_loop_ref") == origin.get("agent_loop_ref")
+                    and r["record"].get("turn_sequence") == a["turn_sequence"]
+                    and r["ordinal"] < turn["ordinal"]]
+    if (not scoped(origin) or origin.get("turn_sequence") != a["turn_sequence"]
+            or origin.get("agent_loop_ref", {}).get("logical_id") != a["agent_loop_ref"]["logical_id"]
+            or len(origin_calls) != 1 or origin_calls[0]["ref"] not in c.get("prior_turn_refs", [])
+            or turn["ordinal"] >= call["ordinal"]):
+        return unavailable("selected_origin_call_not_linked", **facts)
+
+    # Keep the complete original same-loop/prior-turn producer inventory.
+    # Exact different recorded render identities or raw function args can be
+    # excluded without opening another source or prior response. An otherwise
+    # possible producer stays ambiguous, not silently removed by selection.
+    for competing in rows:
+        d = competing["record"]
+        if (competing["ref"] == action_ref or not owned(competing)
+                or competing["ref"]["entity_type"] not in ("agent_action/v2", "agent_action/v3")
+                or d.get("agent_loop_ref", {}).get("logical_id") != a["agent_loop_ref"]["logical_id"]
+                or d.get("agent_turn_ref") not in n.get("prior_turn_refs", [])
+                or d.get("tool_call_id") != a.get("tool_call_id")):
+            continue
+        if d.get("tool_name") not in (None, "read_file"):
+            continue
+        if (competing["ref"]["entity_type"] == "agent_action/v2"
+                and (d.get("state") not in (None, "ACTION_APPLIED") or d.get("tool_error_ref") is not None)):
+            continue
+        if isinstance(d.get("raw_arguments"), str) and d["raw_arguments"] != a["raw_arguments"]:
+            continue
+        r = d.get("result_metadata")
+        if isinstance(r, Mapping) and _key(r) != _key(result):
+            continue
+        return unavailable("selected_competing_producer_not_excluded", **facts)
+    response = turn["payload"].get("response_resource_ref")
+    if not all(isinstance(x, Mapping) and set(x) == {"resource_id", "resource_version_id"}
+               for x in (source, request, response)):
+        return unavailable("selected_material_exact_refs_unavailable", **facts)
+    return {"state": "selected", **facts, "action_ref": action_ref, "invocation_ref": invocation_ref,
+            "origin_response_ref": response, "offset": start, "size": size}
+
+
+def verify_selected_read_inclusion(verified_snapshot, *, action_ref, invocation_ref, cutoff):
+    """One exact registered read and one exact followup, using the original proof."""
+    plan = select_read_inclusion_plan(verified_snapshot, action_ref=action_ref,
+                                     invocation_ref=invocation_ref, cutoff=cutoff)
+    if plan.get("state") != "selected":
+        return {"state": "not_established", "plan": plan, "evidence": [], "wire": "NOT_CHECKED",
+                "semantic_use": "UNKNOWN"}
+    result = _verify_read_coverage(
+        [{"doc_id": "selected", "resource_ref": plan["source_ref"], "required_ranges": []}],
+        verified_snapshot, cutoff=cutoff, selected=plan)
+    proofs = [p for entry in result["evidence"] for p in entry["proofs"]
+              if p["agent_action_ref"] == action_ref and p["llm_invocation_ref"] == invocation_ref]
+    full = bool(proofs) and not result["errors"]
+    return {"state": ("full_requested_slice_in_registered_submitted_request" if full else "not_established"),
+            "plan": plan, "evidence": proofs, "errors": result["errors"],
+            "observation": result.get("selected_observation"),
+            "included_entire_source": (result["selected_observation"]["requested_entire_source"] if full else None),
+            "wire": "NOT_CHECKED", "semantic_use": "UNKNOWN"}
+
+
+__all__ = ["ReadCoverageSnapshot", "collect_read_coverage_snapshot", "verify_required_read_coverage",
+           "select_read_inclusion_plan", "verify_selected_read_inclusion"]

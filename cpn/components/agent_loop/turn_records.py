@@ -185,15 +185,15 @@ class TurnRecordsMechanicsMixin:
         return tuple(self.core.event_store.list_events_by_aggregate(
             loop.loop_id, event_types=("agent_turn_recorded/v2",)))
 
-    def latest_context_overlay(
+    def context_overlay_chain(
             self, loop: AgentLoopSnapshot,
-    ) -> AgentContextOverlay | None:
-        """Hydrate the newest completed v3 replacement-history overlay."""
+    ) -> tuple[AgentContextOverlay, ...]:
+        """Read one immutable, contiguous context-session chain at a Loop cut."""
         if not isinstance(loop, AgentLoopSnapshot):
             raise TypeError("context overlay requires an AgentLoop snapshot")
         candidates: list[tuple[int, AgentContextOverlay]] = []
-        for row in self.core.event_store.object_rows_by_type(
-                "agent_context_compaction/v3"):
+        for row in self.core.event_store.object_rows_by_producer(
+                loop.invocation_ref.entity_id, object_types=("agent_context_compaction/v3",)):
             value = json.loads(str(row["metadata_json"]))
             raw_loop_ref = value.get("agent_loop_ref")
             if (not isinstance(raw_loop_ref, Mapping)
@@ -217,6 +217,24 @@ class TurnRecordsMechanicsMixin:
             if isinstance(revision, bool) or not isinstance(revision, int):
                 raise AgentLoopMechanicalLifecycleError(
                     "context overlay lacks its completed Loop revision")
+            # A legal historical completion may hydrate its exact source cut.
+            # Do not confuse a later committed replacement with that source.
+            if revision > loop.revision:
+                continue
+            completed = self.hydrate_loop(_version_from_payload(
+                exact["agent_loop_ref"]))
+            if (completed.loop_id != loop.loop_id
+                    or completed.revision != revision
+                    or completed.next_turn_sequence != int(exact["last_turn_sequence"]) + 1
+                    or completed.state != AgentLoopState.WAITING_FOR_LLM
+                    or completed.invocation_ref != loop.invocation_ref
+                    or completed.operation_binding_ref != loop.operation_binding_ref
+                    or not isinstance(capsule, Mapping)
+                    or capsule.get("agent_loop_ref") != exact["agent_loop_ref"]
+                    or capsule.get("invocation_ref") != _ref_payload(loop.invocation_ref)
+                    or capsule.get("operation_binding_ref") != _ref_payload(loop.operation_binding_ref)):
+                raise AgentLoopMechanicalLifecycleError(
+                    "context overlay crosses its exact Loop cut")
             candidates.append((revision, AgentContextOverlay(
                 compaction_ref=ref,
                 loop_id=loop.loop_id,
@@ -237,30 +255,87 @@ class TurnRecordsMechanicsMixin:
                     exact["llm_invocation_attempt_ref"]),
             )))
         if not candidates:
-            return None
+            return ()
         candidates.sort(key=lambda item: item[0])
-        if (len(candidates) > 1
-                and candidates[-2][0] == candidates[-1][0]):
-            raise AgentLoopMechanicalLifecycleError(
-                "AgentLoop has multiple context overlays at one revision")
         expected_source_session = 0
-        for _revision, candidate in candidates:
-            if (candidate.source_context_session_ordinal
-                    != expected_source_session):
+        previous_revision = -1
+        previous_last = -1
+        events = self.turn_events(loop)
+        for revision, candidate in candidates:
+            if (revision <= previous_revision
+                    or candidate.source_context_session_ordinal
+                    != expected_source_session
+                    or candidate.last_turn_sequence < previous_last):
                 raise AgentLoopMechanicalLifecycleError(
                     "AgentLoop context sessions are not one contiguous chain")
+            covered = tuple(self.turn_ref_from_event(event) for event in events
+                            if int(event.payload["sequence"])
+                            <= candidate.last_turn_sequence)
+            if covered != candidate.covered_turn_refs:
+                raise AgentLoopMechanicalLifecycleError(
+                    "context overlay does not cover one exact turn prefix")
             expected_source_session = candidate.context_session_ordinal
-        overlay = candidates[-1][1]
-        events = self.turn_events(loop)
-        covered = tuple(
-            self.turn_ref_from_event(event)
-            for event in events
-            if int(event.payload["sequence"])
-            <= overlay.last_turn_sequence)
-        if covered != overlay.covered_turn_refs:
+            previous_revision = revision
+            previous_last = candidate.last_turn_sequence
+        return tuple(candidate for _revision, candidate in candidates)
+
+    def latest_context_overlay(self, loop: AgentLoopSnapshot) -> AgentContextOverlay | None:
+        """Keep existing renderer semantics at the exact requested cut."""
+        chain = self.context_overlay_chain(loop)
+        return chain[-1] if chain else None
+
+    def consumed_length_overlay(self, loop: AgentLoopSnapshot, interruption, *,
+                                chain=None) -> AgentContextOverlay | None:
+        """Locate the unique exact consumed length ancestor of the current slot."""
+        if interruption is None:
+            return None
+        if (interruption.loop_id != loop.loop_id
+                or interruption.sequence != loop.next_turn_sequence):
             raise AgentLoopMechanicalLifecycleError(
-                "context overlay does not cover one exact turn prefix")
+                "length interruption belongs to another Loop slot")
+        if chain is None:
+            chain = self.context_overlay_chain(loop)
+        matches = tuple(item for item in chain
+                        if item.trigger_reason == "response_length"
+                        and item.last_turn_sequence + 1 == loop.next_turn_sequence)
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise AgentLoopMechanicalLifecycleError(
+                "current length slot has multiple consuming overlays")
+        overlay = matches[0]
+        exact = self.exact_object_document(
+            overlay.compaction_ref, expected_type="agent_context_compaction/v3")
+        if (overlay.fact_capsule["loop_revision"] <= interruption.recorded_revision
+                or exact.get("interrupted_llm_invocation_ref")
+                != _ref_payload(interruption.llm_invocation_ref)
+                or exact.get("interrupted_llm_invocation_attempt_ref")
+                != _ref_payload(interruption.llm_invocation_attempt_ref)
+                or exact.get("interrupted_response_resource_ref")
+                != _resource_payload(interruption.response_resource_ref)):
+            raise AgentLoopMechanicalLifecycleError(
+                "length consumption differs from the original response authority")
         return overlay
+
+    def current_normal_provider_registered(self, loop: AgentLoopSnapshot) -> bool:
+        """Do not compact beneath or redispatch a registered current normal call."""
+        ref = _ref_payload(self.loop_ref(loop))
+        for row in self.core.event_store.object_rows_by_producer(
+                loop.invocation_ref.entity_id, object_types=("llm_call_spec/v2",)):
+            document = json.loads(str(row["metadata_json"]))
+            if (document.get("agent_loop_ref") != ref
+                    or document.get("turn_sequence") != loop.next_turn_sequence):
+                continue
+            exact_ref = _version_from_payload(document["llm_call_ref"])
+            exact = self.exact_object_document(
+                exact_ref, expected_type="llm_call_spec/v2")
+            if (document != exact
+                    or exact.get("invocation_ref") != _ref_payload(loop.invocation_ref)
+                    or exact.get("operation_binding_ref") != _ref_payload(loop.operation_binding_ref)):
+                raise AgentLoopMechanicalLifecycleError(
+                    "registered normal call differs from current authority")
+            return True
+        return False
 
     def prior_turn_refs(
             self, loop: AgentLoopSnapshot,
@@ -333,6 +408,15 @@ class TurnRecordsMechanicsMixin:
             size=int(data["response_size"]),
             response_protocol_ref=str(data["response_protocol_ref"]))
         observed = observe_registered_llm_response(payload, authority)
+        # P: the true stock strict observer has already decoded these exact
+        # bytes and represents missing/null as None, even for empty text.
+        # Custom lifecycle/observer paths retain their original second parse.
+        from .mechanical_lifecycle import AgentLoopMechanicalLifecycle
+        from cpn.rpnh import response_protocol
+        stock_observation = (type(self) is AgentLoopMechanicalLifecycle
+            and observe_registered_llm_response is response_protocol.observe_registered_llm_response
+            and type(observed) is response_protocol.LLMTurnObservation
+            and observed.raw_response is authority)
         facts = tuple(AgentToolCallFact(
             item.tool_call_ordinal, item.tool_call_id, item.tool_name,
             item.raw_arguments, item.syntax_errors,
@@ -347,7 +431,8 @@ class TurnRecordsMechanicsMixin:
             response_resource_ref=response_ref,
             response_size=len(payload),
             response_protocol_ref=authority.response_protocol_ref,
-            text_present=json.loads(payload).get("text") is not None,
+            text_present=(observed.text is not None if stock_observation else
+                          json.loads(payload).get("text") is not None),
             tool_calls=facts, finish_reason=observed.finish_reason,
             recorded_revision=int(data["revision"]))
 
@@ -1111,6 +1196,8 @@ class TurnRecordsMechanicsMixin:
             render_tool_result: Callable[
                 [AgentActionRecord, VersionRef], Mapping[str, Any]],
             normal_history_reasoning_replay: bool = False,
+            _older_registered_input_candidates: list | None = None,
+            _mcp_semantic_mirror_candidates: list | None = None,
     ) -> tuple[Mapping[str, Any], ...]:
         """Build ordered history from immutable turns and settled actions."""
         if type(normal_history_reasoning_replay) is not bool:
@@ -1120,6 +1207,7 @@ class TurnRecordsMechanicsMixin:
             list(overlay.model_visible_messages) if overlay is not None else [])
         first_visible_sequence = (
             overlay.last_turn_sequence + 1 if overlay is not None else 0)
+        previous_candidates = None
         for event in self.turn_events(loop):
             if int(event.payload["sequence"]) < first_visible_sequence:
                 continue
@@ -1143,6 +1231,7 @@ class TurnRecordsMechanicsMixin:
                 } for call in turn.tool_calls]
             messages.append(assistant)
             turn_ref = self.turn_ref_from_event(event)
+            current_candidates = [] if _older_registered_input_candidates is not None else None
             for call in turn.tool_calls:
                 from .models import stable_action_id, stable_malformed_action_id
                 action_id = (
@@ -1164,6 +1253,28 @@ class TurnRecordsMechanicsMixin:
                     "role": "tool", "tool_call_id": call.tool_call_id,
                     "content": canonical_json(dict(result)).decode("utf-8"),
                 })
+                # Framework-owned applied source occurrence from this exact
+                # history walk, never inferred from user/tool text.
+                if _mcp_semantic_mirror_candidates is not None:
+                    from .mcp_semantic_mirror import eligible_managed_action
+                    if eligible_managed_action(action, action_ref):
+                        _mcp_semantic_mirror_candidates.append((len(messages)-1, action_ref, action))
+                # Only after the original renderer has genuinely returned.
+                # Position is occurrence-qualified, not a global tool call ID.
+                if (current_candidates is not None and
+                        action.state is AgentLoopState.ACTION_APPLIED
+                        and action.tool_name == "read_file"
+                        and action.tool_error_ref is None
+                        and isinstance(action.result_metadata, Mapping)
+                        and action.result_metadata.get("kind") == "registered_file_read/v1"):
+                    current_candidates.append((len(messages)-1, action_ref, action))
+            if _older_registered_input_candidates is not None:
+                # A fully processed following visible actual recorded turn
+                # makes the prior turn older. The final visible turn is never
+                # included. No recorded-event rescan / loop-counter heuristic.
+                if previous_candidates is not None:
+                    _older_registered_input_candidates.extend(previous_candidates)
+                previous_candidates = current_candidates
         return tuple(messages)
 
 

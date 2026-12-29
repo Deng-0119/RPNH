@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RPNH · Selected task capability facts</title><link rel="stylesheet" href="/capability-facts.css"></head>
+<body><header><div class="brand"><span class="mark">R</span><div><strong>RPNH</strong><small>Ordinary Harness · 普通运行</small></div></div><nav><a href="/">Run Viewer / 运行看板</a><a href="/registry">Registry Browser / 登记索引</a></nav></header>
+<main><section class="lead"><div class="eyebrow">READ-ONLY · ONE SELECTED LOCAL RUN</div><h1>Selected task capability facts</h1><p>选定任务能力事实 · 已有登记和回件不是当前可用性的证明。</p><p>Read the existing selected-run metadata, then select the exact execution role and invocation. No service is probed, no request or resource body is opened, and no task is started. 手动选择同一原任务的元数据、角色及调用版本，不增加服务探测、读取正文或执行任务。</p>
+<button id="load" type="button">Read current canonical cut / 读取当前确版切点</button><output id="status" role="status" aria-live="polite">Not read / 未读取</output></section>
+<section id="observation" hidden><h2>Selected observation / 选定观察</h2><dl class="facts" id="scope"></dl><label for="invocation">Exact role and invocation (select explicitly) / 选择角色与调用确版</label><select id="invocation"><option value="">Choose / 请选择</option></select></section>
+<section id="selection" hidden><h2>Invocation facts / 调用事实</h2><dl class="facts" id="identity"></dl>
+<div id="cards" class="cards"></div><h3>Associated action versions and receipts / 实际动作版本与回件</h3><p>Versions are not separate dispatches. No action, result body or permission is revalidated here. 动作版本不等于发起次数，也不复核正文或当前权限。</p><div id="actions"></div></section>
+</main><script type="module" src="/capability-facts.mjs"></script></body></html>

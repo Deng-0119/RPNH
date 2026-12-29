@@ -138,3 +138,8 @@ Viewer 可缩放、平移并查看节点／弧细节；简要视图用于查看�
 [完整示例](multiuser_release_handoff/README_ZH.md)展示四个受控参与者的独立 Task/Registry/私有智能体 PN，以及独立第五个 Source Registry 的资源控制 PN。原 episode 经原生检查点恢复完成 v2、SQL、QA 检查表、事件和最终交接；最终只读审计 98/98 必需检查通过。Source 不是智能体，原始故障和两项可选历史覆盖 UNKNOWN 保留。
 
 [实际角色 PN 与 Source 详情](multiuser_release_handoff/figures/README_ZH.md) · [原任务及运行依赖](multiuser_release_handoff/RUNNING_ZH.md) · [精确历史结果与边界](multiuser_release_handoff/RESULTS_ZH.md)。新模型运行需授权；这不是官方基准分数、部署或实际回滚验证。
+
+
+## Python 3.14 迁移评审（0.4.0 真实业务示例）
+
+[PYMIG-314](pymig_314/README_ZH.md)记录冻结同版0.4.0实际常规本地 Worker 任务，独立业务评分11/12，漏一项历史预警，原交付正文实际登记并读回。不是提效对照或无模型替身。

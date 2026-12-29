@@ -113,7 +113,8 @@ class RegistryDashboard:
     def __init__(self, run_dir: Path, *, catalog: SchemaCatalog, presentation=None,
                  binding=None, max_checkpoints: int = DEFAULT_MAX_CHECKPOINTS,
                  max_firings: int = DEFAULT_MAX_FIRINGS, source_observations=None,
-                 workset_source_readers=None, user_contribution_view=None):
+                 workset_source_readers=None, user_contribution_view=None,
+                 ordinary_live_pair: bool = False):
         if not isinstance(catalog, SchemaCatalog):
             raise TypeError('an explicit SchemaCatalog is required')
         if (type(max_checkpoints) is not int or max_checkpoints < 1
@@ -125,6 +126,14 @@ class RegistryDashboard:
         self.source_observations = source_observations
         self.workset_source_readers = dict(workset_source_readers or {})
         self.user_contribution_view = user_contribution_view
+        if type(ordinary_live_pair) is not bool:
+            raise TypeError('ordinary live pair selection must be boolean')
+        # Only the explicitly selected ordinary native constructor. The same
+        # class is also used for collaboration and contribution providers.
+        self.ordinary_live_pair_enabled = (
+            ordinary_live_pair and type(self) is RegistryDashboard
+            and user_contribution_view is None and source_observations is None
+            and not self.workset_source_readers)
         core = self._open()
         self.task_id = str(core.task_id)
         self._registry_browser = None
@@ -142,6 +151,20 @@ class RegistryDashboard:
                 self._registry_browser = reader
         return self._registry_browser.registry_browser(params)
 
+    def selected_task_capability_facts(self):
+        # Only an explicit normal native Viewer; never a shared read-HOST or
+        # collaboration/contribution provider. No automatic refresh or body read.
+        if not self.ordinary_live_pair_enabled or type(self) is not RegistryDashboard:
+            raise ValueError('capability facts unavailable')
+        self._bound()
+        from cpn.rpnh.execution_report import project_registry_execution_report
+        result = json.loads(project_registry_execution_report(
+            self.run_dir, catalog=self.catalog, capability_facts=True))
+        if result['source']['task_ref']['logical_id'] != self.task_id:
+            raise ValueError('selected task changed')
+        self._bound()
+        return result
+
     def _open(self):
         return _RegistryCore(self.run_dir, create=False, read_only=True, catalog=self.catalog)
 
@@ -154,10 +177,12 @@ class RegistryDashboard:
         self._bound()
         return public_net(project_registry_net(self.run_dir, catalog=self.catalog))
 
-    def _load(self, core, ref, kind, upper):
+    def _load(self, core, ref, kind, upper, *, chain_view=None):
         reference = _version_from_payload(exact(ref))
-        row = core.event_store.object_row_for_view(
-            core.event_store.canonical_view(through_ordinal=upper), reference.version_id)
+        store = core.event_store
+        view = (store.canonical_view(through_ordinal=upper)
+                if chain_view is None else chain_view())
+        row = store.object_row_for_view(view, reference.version_id)
         if (row is None or row['object_type'] != kind or reference.entity_type != kind
                 or str(reference.entity_id) != row['logical_id']):
             raise ValueError('historical object is not canonical at the selected boundary')
@@ -185,11 +210,20 @@ class RegistryDashboard:
         net_ref = exact(observation['source']['net_ref'])
         ref = exact(observation['net']['marking']['checkpoint_ref'])
         items, seen, end = [], set(), 'initial_checkpoint'
+        view = None
+
+        def chain_view():
+            nonlocal view
+            if view is None:
+                view = core.event_store.canonical_view(through_ordinal=upper)
+            return view
+
         while ref is not None and len(items) < self.max_checkpoints:
             if ref['version_id'] in seen:
                 raise ValueError('checkpoint predecessor cycle')
             seen.add(ref['version_id'])
-            checkpoint = self._load(core, ref, 'marking_checkpoint/v1', upper)
+            checkpoint = self._load(
+                core, ref, 'marking_checkpoint/v1', upper, chain_view=chain_view)
             if checkpoint['net_instance_ref'] != net_ref:
                 end = 'net_version_boundary'
                 break
@@ -227,6 +261,11 @@ class RegistryDashboard:
         if before is not None and (type(before) is not int or before < 0):
             raise ValueError('invalid history cursor')
         core, obs, chain, end = self._capture()
+        result = self._history_from_capture(obs, chain, end, before=before, limit=limit)
+        self._stable(core, obs)
+        return result
+
+    def _history_from_capture(self, obs, chain, end, *, before, limit):
         eligible = [x for x in chain if before is None or x['cursor'] < before]
         page = eligible[:limit]
         result = {'schema_version': 'rpnh/dashboard_history/v1', 'source': obs['source'],
@@ -235,7 +274,6 @@ class RegistryDashboard:
                   'coverage': 'current_net_canonical_checkpoints', 'end_reason': end,
                   'provisional_history': 'unsupported',
                   'max_chain': self.max_checkpoints}
-        self._stable(core, obs)
         return result
 
     def _firings(self, core, obs, upper, historical):
@@ -375,6 +413,11 @@ class RegistryDashboard:
         if cursor is not None and (type(cursor) is not int or cursor < 0):
             raise ValueError('invalid checkpoint cursor')
         core, obs, chain, end = self._capture()
+        response = self._dashboard_from_capture(core, obs, chain, end, cursor=cursor)
+        self._stable(core, obs)
+        return response
+
+    def _dashboard_from_capture(self, core, obs, chain, end, *, cursor):
         current_upper = obs['source']['verified_head_ordinal']
         selected = chain[0] if cursor is None else next((x for x in chain if x['cursor'] == cursor), None)
         if selected is None:
@@ -425,8 +468,20 @@ class RegistryDashboard:
                                  'firings': 'current_observations' if cursor is None else 'canonical_only',
                                  'provisional_history': 'unsupported', 'terminal_evidence': 'not_provided'},
                     'observed_at': datetime.now(timezone.utc).isoformat()}
-        self._stable(core, obs)
         return response
+
+    def live_pair(self):
+        """One original capture, one verified later observation, two read DTOs."""
+        if not self.ordinary_live_pair_enabled:
+            raise NotImplementedError('ordinary live pair is not configured')
+        core, obs, chain, end = self._capture()
+        frame = self._dashboard_from_capture(core, obs, chain, end, cursor=None)
+        # Detached history DTO, not a second source read; no captured state is
+        # retained by the provider or shared between requests.
+        history = deepcopy(self._history_from_capture(obs, chain, end, before=None, limit=100))
+        self._stable(core, obs)
+        return {'schema_version': 'rpnh/dashboard_live_pair/v1',
+                'frame': frame, 'history': history}
 
 
 def main():
@@ -460,7 +515,7 @@ def _main():
         provider = RegistryDashboard(
             args.run, catalog=agent_task_catalog(), presentation=manifest,
             max_checkpoints=args.max_checkpoints,
-            max_firings=args.max_firings)
+            max_firings=args.max_firings, ordinary_live_pair=True)
         if args.describe:
             frame = provider.dashboard()
             print(json.dumps({'source': frame['source'], 'presentation': frame['presentation'],

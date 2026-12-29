@@ -1,3 +1,5 @@
+> **当前常规 Harness 源码：0.4.0。** 最新双语[产品说明与安装边界](README.md) · [0.4.0 真实 PYMIG-314 示例](examples/pymig_314/README_ZH.md) · [变更记录](CHANGELOG_ZH.md)。源码同步不等于 npm 或 GitHub 安装包已发行，实际可取版本以各自公开发行记录为准。下文保留0.2.0历史入门说明，请勿将其当成当前安装版本。
+
 > [RPNH v0.2.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.2.0) 通过 GitHub wheel 提供；固定 npm 安装入口仍为 v0.1.0。
 
 # RPNH Harness

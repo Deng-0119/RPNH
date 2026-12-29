@@ -11,7 +11,8 @@ from typing import Mapping
 
 from .api import (API_VERSION_V2, PluginDefinition, PluginError, PluginOperation,
                   checked_account_requirement, json_copy, plugin_implementation, symbol, version)
-from .mcp_contracts import SelectedTool
+from .mcp_contracts import (SelectedTool, STRICT_SCHEMA_PROFILE,
+                            LEGACY_STDIO_OWNER_REPO_SCHEMA_PROFILE)
 from .mcp_stdio import StdioDeployment, invoke_selected
 
 
@@ -49,6 +50,29 @@ def invoke_mcp_tool(context, arguments):
     if plugin != config["plugin_name"] or alias not in config["tools"]:
         raise PluginError("mcp_operation_not_selected")
     selection = SelectedTool(alias, config["tools"][alias])
+    return invoke_selected(
+        _deployment(config["deployment"]), selection, arguments,
+        environment=context.child_environment,
+        timeout_seconds=context.remaining_seconds,
+        cancelled=lambda: context.cancelled,
+    )
+
+
+@plugin_implementation("rpnh.mcp.selected_stdio_tool", "2")
+def invoke_profiled_mcp_stdio_tool(context, arguments):
+    config = context.config
+    if (config["schema_version"] != "rpnh/mcp_deployment_binding/v2"
+            or context.operation_id.count("/") != 1):
+        raise PluginError("mcp_operation_identity_invalid")
+    plugin, alias = context.operation_id.split("/")
+    if (plugin != config["plugin_name"] or alias not in config["tools"]
+            or config["schema_profiles"].get(alias) != LEGACY_STDIO_OWNER_REPO_SCHEMA_PROFILE):
+        raise PluginError("mcp_operation_not_selected")
+    selection = SelectedTool(alias, config["tools"][alias],
+                             schema_profile=config["schema_profiles"][alias])
+    # Original invocation performs exact 2025-11-25 negotiation, complete
+    # descriptor comparison and one low-level RawResult request on this stdio
+    # connection. Neither schema projection nor annotations select an account.
     return invoke_selected(
         _deployment(config["deployment"]), selection, arguments,
         environment=context.child_environment,
@@ -105,12 +129,17 @@ def mcp_plugin(*, name: str, plugin_version: str, deployment: StdioDeployment,
               "plugin_name": name, "deployment": json_copy(asdict(deployment)),
               "tools": {tool.selection.alias: json_copy(tool.selection.descriptor)
                         for tool in tools}}
+    if any(tool.selection.schema_profile != STRICT_SCHEMA_PROFILE for tool in tools):
+        config["schema_version"] = "rpnh/mcp_deployment_binding/v2"
+        config["schema_profiles"] = {
+            tool.selection.alias: tool.selection.schema_profile for tool in tools}
     operations = tuple(PluginOperation(
         name=tool.selection.alias,
         description=(tool.selection.descriptor.get("description") or
                      "Invoke the selected MCP tool " + tool.selection.remote_name),
         input_schema=tool.selection.input_schema, output_schema=_OBSERVATION_SCHEMA,
-        handler=invoke_mcp_tool, effect=tool.effect,
+        handler=(invoke_mcp_tool if tool.selection.schema_profile == STRICT_SCHEMA_PROFILE
+                 else invoke_profiled_mcp_stdio_tool), effect=tool.effect,
         timeout_seconds=tool.timeout_seconds, max_result_bytes=deployment.max_result_bytes,
         identity_version="v2", declaration_revision=tool.declaration_revision,
         account_requirement=tool.account_requirement,

@@ -386,6 +386,19 @@ class Harness:
             self._waiting[key] = result
             self._pending.pop(key)
             self._refresh_terminal()
+            # A resource release may have settled before this callback retained
+            # the already-durable wait. Recheck the Registry once using the
+            # existing bounded promotion routine, not a new wait/poll queue.
+            if (result.kind == "resource_wait"
+                    and self._terminal_ref is None
+                    and not self._owner_stop_requested
+                    and not self._terminal_handoff
+                    and self._completion_error is None):
+                self._resume_resource_waits(
+                    idempotency_key=(
+                        "harness:resource-wake-after-retain:"
+                        f"{key.version_id}"),
+                    wake_reason="lock_compatible")
             return result
         except Exception as exc:
             if (not durable_products
@@ -400,7 +413,10 @@ class Harness:
                 self._completion_error = exc
             return None
 
-    def _resume_resource_waits(self, *, idempotency_key: str) -> int:
+    def _resume_resource_waits(
+            self, *, idempotency_key: str,
+            wake_reason: Literal["firing_settled", "lock_compatible"] = "firing_settled",
+    ) -> int:
         """Resume every retained wait Registry can currently promote."""
         from .registry.agent_resource_broker import (
             AgentResourceWaitCandidate,
@@ -426,7 +442,9 @@ class Harness:
             grant = promote_one_waiting_agent_resource(
                 self.owner._core, candidates,
                 idempotency_key=(
-                    f"{idempotency_key}:promotion:{promotion_ordinal}"))
+                    f"{idempotency_key}:promotion:{promotion_ordinal}"),
+                **({"wake_reason": wake_reason}
+                   if wake_reason != "firing_settled" else {}))
             if grant is None:
                 break
             key = grant.operation_execution_lease_ref

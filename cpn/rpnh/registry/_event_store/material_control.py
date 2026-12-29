@@ -5,6 +5,8 @@ No material queue, content identifier or independent command store is introduced
 """
 from __future__ import annotations
 
+from .catalog_command_storage import load_command_row
+
 import json
 from collections.abc import Mapping
 
@@ -76,7 +78,7 @@ def _original_action(db, prepared, expected_kind):
         "WHERE o.version_id=?", (str(prepared.version_id),)).fetchone()
     if row is None or row["status"] != "committed":
         raise RegistryConflict("material lacks its original committed transaction")
-    material = json.loads(row["command_json"]).get("user_collaboration")
+    material = load_command_row(row).get("user_collaboration")
     if not isinstance(material, dict) or material.get("kind") != expected_kind:
         raise RegistryConflict("material was not accepted through its trusted HOST action")
     return row["idempotency_key"], material

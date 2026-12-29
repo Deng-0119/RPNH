@@ -53,7 +53,8 @@ def run_cli(host: str, binder: Callable[..., RegistryViewBinding], argv=None) ->
                                      binding=binding,
                                      presentation=load_presentation(args.presentation),
                                      max_checkpoints=args.max_checkpoints,
-                                     max_firings=args.max_firings)
+                                     max_firings=args.max_firings,
+                                     ordinary_live_pair=type(binding) is RegistryViewBinding)
         return serve_projection(provider, port=args.port, open_browser=not args.no_open,
                                 show_resources=args.show_resources,
                                 session_timeout_seconds=args.session_timeout)

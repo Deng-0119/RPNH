@@ -223,6 +223,7 @@ def build_agent_system_initialization(
     task_calls_used: int,
     semantic_output_port_ids: tuple[str, ...] = (),
     verified_evidence_output_port_ids: tuple[str, ...] = (),
+    write_example_binding: tuple[str, str] | None = None,
     workspace_root: str | None = None,
     user_attachments: tuple[UserAttachmentNavigation, ...] = (),
 ) -> AgentSystemInitialization:
@@ -328,44 +329,104 @@ def build_agent_system_initialization(
          "complete_interaction may be "
          "in the same response when complete_interaction is the final ordered "
          "tool call."),
-        ("Task-scope rule: the exact user message delivered for this firing is "
-         "your sole semantic assignment. Use the available calls to complete its "
-         "required outputs; do not spend turns on unrelated investigation, "
-         "self-assigned extensions, or work not needed by that assignment. This "
-         "rule is execution guidance and is not a framework judgment of semantic "
-         "quality or sufficiency."),
-        (IMMEDIATE_COMPLETION_GUIDANCE.replace("write_file", "submit_candidate")
-         if candidate_only else IMMEDIATE_COMPLETION_GUIDANCE),
-        ("Completion rule: decide when this role's assigned semantic "
-         "responsibility is complete. As soon as the required outputs are "
-         "registered, finish immediately."),
-        ("Registry file authority: Registry is the authoritative core for "
-         "finding file identities, requesting one exact immutable version, "
-         "and reading its registered bytes. A workspace path is only a staged "
-         "view of Registry-authorized material; it is not a second file "
-         "authority. Use exact Registry indexes and request_resource when a "
-         "needed version is not already a Located input."),
-        ("Evidence-first execution rule: before new execution or reconstruction, "
-         "inspect the supplied Located-input and Registry summaries, relevant "
-         "critic or continuation advice, and already-delivered tool or result "
-         "evidence. Reuse evidence and outputs that already satisfy the assignment. "
-         "Read exact originals only to resolve a necessary gap, and perform or "
-         "repeat work only when it is missing, failed, contradictory, or needed to "
-         "validate a declared change."),
-        ("Automatic Registry-index rule: the framework supplies exact Registry "
-         "file indexes for declared graph relationships, the current node's "
-         "outputs, and review evidence needed by the current responsibility. "
-         "The declared graph, not node-array position, determines upstream "
-         "visibility and any affected rework region. Unaffected settled branches "
-         "remain evidence. Use the supplied exact Registry facts; do not infer "
-         "relationships from position or predict filenames."),
-        ("Role-ownership and evidence-chain rule: perform only the work assigned "
-         "to this role. Consume exact registered upstream evidence instead of "
-         "repeating another role's work merely to recreate it. If upstream "
-         "evidence is unsupported, contradictory, or insufficient, preserve "
-         "that limitation while completing the work this role can legitimately "
-         "perform; do not silently take over the upstream responsibility. The "
-         "paired critic decides the declared A2C route."),
+        # Condense only the stock ordinary actor's seven overlapping guidance
+        # clauses. The actual tools, authority, roles and supplied facts remain
+        # unchanged. Other roles/contracts and additional tool surfaces keep
+        # their original guidance verbatim.
+        *((
+            ("Task-scope and completion rule: the exact user message delivered "
+             "for this firing is your sole semantic assignment. Perform only "
+             "this role's work using available calls. Hard requirements are "
+             "only the explicit original assignment, this role's faithful "
+             "task-derived responsibility, and its required outputs. Decide "
+             "when those requirements and necessary registered evidence are "
+             "satisfied; submit the required outputs, then complete immediately "
+             "as soon as they are registered. "
+             "Do not spend further provider or tool calls on unrelated "
+             "investigation, self-assigned extensions, optional optimization, "
+             "elegance, robustness beyond a declared bound, method preferences, "
+             "solver convergence beyond declared acceptance, unrequired "
+             "evidence, or other work not needed by the assignment. Role "
+             "prompts or critics cannot turn undeclared method "
+             "or quality preferences into hard requirements. Required write_file "
+             "and complete_interaction calls cannot be bypassed. This is "
+             "execution guidance, not a framework judgment of semantic quality "
+             "or sufficiency."),
+            ("Registry file authority and index rule: Registry is authoritative "
+             "for finding file identities, requesting exact immutable versions "
+             "and reading their registered bytes. Workspace paths are only "
+             "Registry-authorized staged views, not a second authority. Use "
+             "the supplied exact Registry indexes and facts for declared graph "
+             "relationships, current node outputs and required review evidence. "
+             "The declared graph, not node positions, determines upstream "
+             "visibility and affected rework; unaffected settled branches "
+             "remain evidence. Do not infer links from position or predict "
+             "filenames."
+             + (" If a needed version is missing, call request_resource alone "
+                "in its turn and wait for the access decision."
+                if REQUEST_RESOURCE_TOOL_NAME in names else "")),
+            ("Evidence-first and role-ownership rule: before execution or "
+             "reconstruction, inspect supplied Located-input and Registry "
+             "summaries, relevant critic or continuation advice, and delivered "
+             "tool or result evidence. Reuse exact registered upstream evidence "
+             "and outputs that satisfy the assignment instead of redoing "
+             "another role's work. Read exact originals only to resolve a "
+             "necessary gap; perform or repeat work only when missing, failed, "
+             "contradictory, or needed to validate a declared change. Preserve "
+             "unsupported, contradictory or insufficient upstream evidence as "
+             "a limitation while completing legitimate local work; do not "
+             "silently take over upstream responsibility. In a declared A2C "
+             "route the paired critic decides that route."),
+        ) if (role == "actor" and output_kind == "ordinary_document"
+              and not candidate_only
+              and {"write_file", "complete_interaction"}.issubset(names)
+              and set(names).issubset({
+                  "complete_interaction", "delegate_leaf",
+                  "query_environment_resources", "query_registry_resources",
+                  "read_action_output", "read_file", "request_resource",
+                  "search_text", "workspace", "write_file",
+              })) else (
+            ("Task-scope rule: the exact user message delivered for this firing is "
+             "your sole semantic assignment. Use the available calls to complete its "
+             "required outputs; do not spend turns on unrelated investigation, "
+             "self-assigned extensions, or work not needed by that assignment. This "
+             "rule is execution guidance and is not a framework judgment of semantic "
+             "quality or sufficiency."),
+            (IMMEDIATE_COMPLETION_GUIDANCE.replace("write_file", "submit_candidate")
+             if candidate_only else IMMEDIATE_COMPLETION_GUIDANCE),
+            ("Completion rule: decide when this role's assigned semantic "
+             "responsibility is complete. As soon as the required outputs are "
+             "registered, finish immediately."),
+            ("Registry file authority: Registry is the authoritative core for "
+             "finding file identities, requesting one exact immutable version, "
+             "and reading its registered bytes. A workspace path is only a staged "
+             "view of Registry-authorized material; it is not a second file "
+             "authority. Use exact Registry indexes."
+             + (" If a needed version is missing, call request_resource alone "
+                "in its turn and wait for the access decision."
+                if REQUEST_RESOURCE_TOOL_NAME in names else "")),
+            ("Evidence-first execution rule: before new execution or reconstruction, "
+             "inspect the supplied Located-input and Registry summaries, relevant "
+             "critic or continuation advice, and already-delivered tool or result "
+             "evidence. Reuse evidence and outputs that already satisfy the assignment. "
+             "Read exact originals only to resolve a necessary gap, and perform or "
+             "repeat work only when it is missing, failed, contradictory, or needed to "
+             "validate a declared change."),
+            ("Automatic Registry-index rule: the framework supplies exact Registry "
+             "file indexes for declared graph relationships, the current node's "
+             "outputs, and review evidence needed by the current responsibility. "
+             "The declared graph, not node-array position, determines upstream "
+             "visibility and any affected rework region. Unaffected settled branches "
+             "remain evidence. Use the supplied exact Registry facts; do not infer "
+             "relationships from position or predict filenames."),
+            ("Role-ownership and evidence-chain rule: perform only the work assigned "
+             "to this role. Consume exact registered upstream evidence instead of "
+             "repeating another role's work merely to recreate it. If upstream "
+             "evidence is unsupported, contradictory, or insufficient, preserve "
+             "that limitation while completing the work this role can legitimately "
+             "perform; do not silently take over the upstream responsibility. The "
+             "paired critic decides the declared A2C route."),
+        )),
         ("Executable-work guidance: when a declared hard requirement or necessary "
          "registered evidence requires executing created or changed work, run a "
          "small bounded smoke check before a long or high-cost run, inspect the "
@@ -491,8 +552,10 @@ def build_agent_system_initialization(
                "To publish semantic output, use write_file "
                "with direct content or with an exact current Registry source. The ") +
             "same private workspace remains available while this responsibility "
-            "is being completed. Use read_action_output for an earlier command "
-            "result when needed. Network access is unavailable.")
+            "is being completed."
+            + (" Use read_action_output for an earlier command result when needed."
+               if "read_action_output" in names else "")
+            + " Network access is unavailable.")
         if "read_file" in names:
             sections.append(READ_FILE_WORKSPACE_ROUTING_GUIDANCE)
     if "query_environment_resources" in names:
@@ -503,9 +566,11 @@ def build_agent_system_initialization(
         sections.append(
             "Registry resource discovery: query_registry_resources searches only "
             "bounded metadata authorized to this firing and does not open bodies. "
-            "Use its summaries first; select an exact resource identity or path, "
-            "then use request_resource, read_file, or search_text only when the "
-            "original body is needed.")
+            "Use summaries to select an exact version. A match grants no access."
+            + (" Use read_file only for an exact authorized text input path"
+               + (" or a next-turn path granted by request_resource"
+                  if REQUEST_RESOURCE_TOOL_NAME in names else "") + "."
+               if "read_file" in names else ""))
     if user_attachments:
         if ("query_registry_resources" not in names
                 or "request_resource" not in names):
@@ -563,11 +628,14 @@ def build_agent_system_initialization(
             "to the firing-private workspace root. Start with semantic_name, "
             "file_name, source_relative_path, and summary to select relevant "
             "files. A summary is a navigation abstract, never a substitute for "
-            "the original evidence. When looking for a symbol, requirement, "
-            "constant, or reported result, use search_text before reading full "
-            "pages; then inspect only the necessary original passages through "
-            + ("read_file" if "read_file" in names else "workspace")
-            + ". A nonempty head_preview is only a bounded partial locator aid; "
+            "the original evidence."
+            + (" Use search_text on a Located UTF-8 input to locate specific passages."
+               if "search_text" in names else "")
+            + (" Inspect the necessary text through read_file."
+               if "read_file" in names else
+               " Inspect the necessary staged files through workspace."
+               if "workspace" in names else "")
+            + " A nonempty head_preview is only a bounded partial locator aid; "
             "short resources omit it so a complete body is never inlined.")
     else:
         sections.append("Located inputs: none.")
@@ -601,11 +669,10 @@ def build_agent_system_initialization(
          "An accepted bundle supplies the exact registered product and check "
          "references; complete_interaction closes those current products."
          if candidate_only else
-         "Ordinary documents: materialize the direct nonempty human-readable body "
-         "in the workspace and register it against "
-         "registry_v1/agent_document/v2. The body is opaque; do not "
-         "construct a semantic JSON envelope and the framework will not wrap, "
-         "parse, normalize, or rewrite it."
+         "For an ordinary document, use write_file to materialize and register "
+         "the product. For application/rpnh_agent_text/v1, supply nonempty "
+         "direct text as content. For other schemas, supply one matching JSON "
+         "document. A local path alone cannot serve as a source."
          if output_kind == "ordinary_document" else
          "ModuleDeclaration: materialize one JSON object that conforms to the "
          "registered rpnh/module_declaration/v1 schema, register it on the "
@@ -647,7 +714,7 @@ def build_agent_system_initialization(
                 '- query_registry_resources: {"query":"controller","view":"current"}')
         if "workspace" in names:
             sections.append(
-                '- workspace: {"script":"ls -la && sed -n \'1,200p\' located_inputs/task.txt"}')
+                '- workspace: {"script":"ls -la","timeout_seconds":30}')
         if "write_file" in names:
             example = {
                 "path": "outputs/report.md",
@@ -660,11 +727,19 @@ def build_agent_system_initialization(
                     "description": "Final review based on registered evidence.",
                     "content": '{"body":"review based on registered evidence"}',
                 }
-            if semantic_ports:
-                example["output_port_id"] = semantic_ports[0]
+            binding = {}
+            if write_example_binding is not None:
+                outcome, port = write_example_binding
+                binding = {"outcome_id": outcome, "output_port_id": port}
+                sections.append(
+                    "For every write, use the outcome and matching ports from "
+                    "your chosen bundle. Supply either content or an authorized "
+                    "current source for each product.")
+            elif semantic_ports:
+                binding = {"output_port_id": semantic_ports[0]}
             sections.append(
                 "- write_file: " + json.dumps(
-                    example, ensure_ascii=True, sort_keys=True,
+                    {**example, **binding}, ensure_ascii=True, sort_keys=True,
                     separators=(",", ":")))
             if "query_registry_resources" in names:
                 sections.append(
@@ -679,8 +754,7 @@ def build_agent_system_initialization(
                             "resource_version_id": (
                                 "resource_version:" + "0" * 32),
                         },
-                        **({"output_port_id": semantic_ports[0]}
-                           if semantic_ports else {}),
+                        **binding,
                     }, ensure_ascii=True, sort_keys=True,
                         separators=(",", ":"))
                     + " (replace both zero identities with the exact selected "
@@ -750,6 +824,39 @@ def optional_agent_loop_schema_data():
     schemas.update(program_schemas)
     types.extend(program_types)
     return schemas, tuple(types)
+
+
+class _RequestPreparationMaterials:
+    """One stock Owner callback, never a service attribute or cross-turn cache."""
+    __slots__ = ("context", "declaration", "catalog", "projected", "usable")
+
+    def __init__(self):
+        self.context = None
+        self.declaration = None
+        self.catalog = None
+        self.projected = []
+        self.usable = True
+
+    def same(self, context):
+        if self.context is None or context != self.context:
+            self.usable = False
+        return self.usable
+
+    def ordered_payloads(self, context, located):
+        if not self.same(context) or len(self.projected) != len(located):
+            return None
+        by_occurrence = {id(item): (source, item, payload)
+                         for source, item, payload in self.projected}
+        if len(by_occurrence) != len(located):
+            return None
+        result = []
+        for item in located:
+            captured = by_occurrence.get(id(item))
+            if (captured is None or captured[1] is not item
+                    or captured[0] != context or type(captured[2]) is not bytes):
+                return None
+            result.append(captured[2])
+        return tuple(result)
 
 
 class ContextExecutionMixin:
@@ -847,9 +954,15 @@ class ContextExecutionMixin:
         return parse_agent_tool_catalog(catalogs[0])
 
     def _catalog(self, context, catalog):
+        return ContextExecutionMixin._catalog_for_preparation(
+            self, context, catalog, frame=None)
+
+    def _catalog_for_preparation(self, context, catalog, *, frame):
         from .managed_identity import validate_tool_catalog_binding
-        ref, _, payload = self._static(context, "optional_agent_tool_catalog")
-        _, compiled, operation = self._declared(context)
+        catalog_material = self._static(context, "optional_agent_tool_catalog")
+        ref, _, payload = catalog_material
+        declaration = self._declared(context)
+        _, compiled, operation = declaration
         managed = self._managed_tool_bindings(context)
         validate_tool_catalog_binding(
             catalog=catalog, registered_payload=payload, compiled=compiled,
@@ -860,6 +973,14 @@ class ContextExecutionMixin:
             from .action_execution import OptionalAgentCapabilityUnavailable
             raise OptionalAgentCapabilityUnavailable(
                 "optional loop supports only exact declared capabilities")
+        # No capture until the original complete capability validation succeeds.
+        if frame is not None:
+            if managed:
+                frame.usable = False
+            else:
+                frame.context = context
+                frame.declaration = declaration
+                frame.catalog = catalog_material
         return ref
 
     def _managed_tool_bindings(self, context):
@@ -893,7 +1014,9 @@ class ContextExecutionMixin:
             operation.declaration.config["resource_bounds"]["max_tool_turns"], catalog,
             self._catalog(context, catalog), idempotency_key)
 
-    def _normal_history_reasoning_replay(self, context, loop):
+    def _normal_history_reasoning_replay(self, context, loop, *, selected_registered_input_history=False,
+                                         selected_registry_catalog_delivery=False,
+                                         selected_mcp_semantic_mirror=False):
         from cpn.llm_adapters.config import (
             normal_history_reasoning_replay_from_policy,
         )
@@ -902,8 +1025,38 @@ class ContextExecutionMixin:
         if backend["model"] != loop.model_condition:
             raise ResourceIntegrityFault(
                 "normal history policy crossed its exact loop/model")
+        if selected_registered_input_history:
+            from cpn.rpnh.runtime_policy import REGISTERED_INPUT_HISTORY_MODE, REGISTERED_INPUT_HISTORY_FIELD
+            policy = backend["selection"]
+            runtime = policy.get("runtime")
+            if (policy.get("adapter_kind") != "local_process" or
+                    policy.get("normal_history_reasoning_replay", False) is not False or
+                    not isinstance(runtime, Mapping) or
+                    runtime.get(REGISTERED_INPUT_HISTORY_FIELD) != REGISTERED_INPUT_HISTORY_MODE):
+                raise ResourceIntegrityFault("selected registered input history differs from the actual registered ordinary backend")
+        if selected_registry_catalog_delivery:
+            from cpn.rpnh.runtime_policy import REGISTRY_CATALOG_DELIVERY_MODE, REGISTRY_CATALOG_DELIVERY_FIELD
+            policy = backend["selection"]
+            runtime = policy.get("runtime")
+            if (policy.get("adapter_kind") != "local_process" or
+                    policy.get("normal_history_reasoning_replay", False) is not False or
+                    not isinstance(runtime, Mapping) or
+                    runtime.get(REGISTRY_CATALOG_DELIVERY_FIELD) != REGISTRY_CATALOG_DELIVERY_MODE):
+                raise ResourceIntegrityFault("selected registry catalog delivery differs from the actual registered ordinary backend")
+        # A selected representation must agree with the immutable backend
+        # on every fresh/resumed turn; no silent switch after an overlay.
+        from cpn.rpnh.runtime_policy import MCP_SEMANTIC_MIRROR_MODE, MCP_SEMANTIC_MIRROR_FIELD
+        policy = backend["selection"]
+        runtime = policy.get("runtime")
+        registered_mirror = isinstance(runtime, Mapping) and MCP_SEMANTIC_MIRROR_FIELD in runtime
+        if (registered_mirror != selected_mcp_semantic_mirror or
+                (selected_mcp_semantic_mirror and
+                 (policy.get("adapter_kind") != "local_process" or
+                  policy.get("normal_history_reasoning_replay", False) is not False or
+                  runtime.get(MCP_SEMANTIC_MIRROR_FIELD) != MCP_SEMANTIC_MIRROR_MODE))):
+            raise ResourceIntegrityFault("selected MCP semantic mirror differs from the actual registered ordinary backend")
         return normal_history_reasoning_replay_from_policy(
-            backend["selection"], model_condition=loop.model_condition)
+            policy, model_condition=loop.model_condition)
 
     def _target(self, context):
         binding = self.kernel._exact_object(context.operation_binding_ref,
@@ -925,10 +1078,21 @@ class ContextExecutionMixin:
         )
 
     def prepare_agent_system_initialization_v1(self, execution, loop, catalog):
+        return ContextExecutionMixin._initialization_for_preparation(
+            self, execution, loop, catalog, frame=None)
+
+    def _initialization_for_preparation(self, execution, loop, catalog, *, frame):
         execution = self._execution(execution, loop)
-        self._catalog(self._context(loop), catalog)
-        _binding, _compiled, operation = self._declared(
-            self._context(loop))
+        if frame is None:
+            self._catalog(self._context(loop), catalog)
+        else:
+            ContextExecutionMixin._catalog_for_preparation(
+                self, self._context(loop), catalog, frame=frame)
+        context = self._context(loop)
+        if frame is not None and frame.same(context):
+            _binding, _compiled, operation = frame.declaration
+        else:
+            _binding, _compiled, operation = self._declared(context)
         semantic_outcomes = tuple(
             outcome for outcome in operation.declaration.outcomes
             if outcome.name != "interrupted")
@@ -941,7 +1105,14 @@ class ContextExecutionMixin:
             for outcome in semantic_outcomes
             for product in outcome.products
         })
-        located = self._project_workspace(execution, loop)
+        if frame is not None and frame.usable:
+            # This stock helper retains each genuinely projected descriptor
+            # and the raw bytes from its original authorized body read.
+            from .workspace import WorkspaceExecutionMixin
+            located = WorkspaceExecutionMixin._project_workspace_for_preparation(
+                self, execution, loop, captured=frame.projected)
+        else:
+            located = self._project_workspace(execution, loop)
         task_calls_used = self.core.event_store.actual_model_call_counts()[0]
         return build_agent_system_initialization(
             invocation_ref=loop.invocation_ref,
@@ -953,13 +1124,34 @@ class ContextExecutionMixin:
             output_contract=(
                 "Use exactly one declared semantic outcome bundle: "
                 + json.dumps(outcome_bundles, sort_keys=True)
-                + ". Every agent-created regular workspace file is registered "
-                  "and later agents receive the current Registry version."),
+                + ". Each port in the selected bundle accepts at most one "
+                  "semantic product per firing. Private workspace drafts are "
+                  "not thereby registered resources or semantic products; "
+                  "eligible workspace changes synchronize at finalization. "
+                  "Registration during a firing is not canonical settlement "
+                  "or access for a later role."
+                + (" Inspect a known private draft with workspace."
+                   if "workspace" in catalog.tool_names else "")
+                + (" Use query_registry_resources only when discovery of "
+                   "authorized registered metadata is needed; use known exact "
+                   "authorized references directly."
+                   if "query_registry_resources" in catalog.tool_names else "")
+                + (" Write each required separate formal product to its own "
+                   "declared port. If the selected bundle has only one port, "
+                   "combine products only if the assignment permits; otherwise "
+                   "report the unmet separate-output requirement and need for "
+                   "an Owner-configured multi-port workflow."
+                   if "write_file" in catalog.tool_names else "")),
             llm_turn_cap=loop.llm_turn_budget,
             llm_turns_used=loop.llm_turns_used,
             task_call_cap=self.core.event_store.ordinary_model_call_limit(),
             task_calls_used=task_calls_used,
             semantic_output_port_ids=tuple(semantic_output_ports),
+            # Keep each example within one declared bundle, even when
+            # the sorted first port belongs to a different outcome.
+            write_example_binding=next(
+                ((name, ports[0]) for name, ports in outcome_bundles.items() if ports),
+                None),
             workspace_root=".",
         )
 
@@ -967,21 +1159,83 @@ class ContextExecutionMixin:
     def _input_path(ref):
         return f"registered_resources/{ref.resource_id.value}/{ref.resource_version_id.value}/content"
 
+    def prepare_selected_registered_input_history_context_v1(
+            self, execution, loop, catalog, *, tool_output_byte_limit=10_000):
+        """Explicit opt-in stock normal context, never a new source read grant."""
+        return self.prepare_agent_turn_context_v1(execution, loop, catalog,
+            tool_output_byte_limit=tool_output_byte_limit,
+            _reference_older_registered_inputs=True)
+
+    def prepare_selected_registry_catalog_delivery_context_v1(
+            self, execution, loop, catalog, *, tool_output_byte_limit=10_000,
+            reference_older_registered_inputs=False):
+        """Private current ordinary selection; only existing exact registered results."""
+        from .optional_execution import OptionalAgentLoopRegistryService
+        if (type(self) is not OptionalAgentLoopRegistryService or
+                type(reference_older_registered_inputs) is not bool or
+                not OptionalAgentLoopRegistryService._stock_registry_catalog_delivery_available(self)):
+            raise ResourceIntegrityFault("selected registry catalog delivery requires the current stock service")
+        frame = (_RequestPreparationMaterials()
+                 if OptionalAgentLoopRegistryService._stock_gateway_material_preparation_available(self) else None)
+        return ContextExecutionMixin._turn_context_for_preparation(
+            self, execution, loop, catalog, frame=frame,
+            tool_output_byte_limit=tool_output_byte_limit,
+            _reference_older_registered_inputs=reference_older_registered_inputs,
+            _complete_registry_catalog_delivery=True)
+
+    def prepare_selected_mcp_semantic_mirror_context_v1(
+            self, execution, loop, catalog, *, tool_output_byte_limit=10_000,
+            reference_older_registered_inputs=False, complete_registry_catalog_delivery=False):
+        """Explicit private stock path; model presentation never a new source grant."""
+        from .optional_execution import OptionalAgentLoopRegistryService
+        if (type(self) is not OptionalAgentLoopRegistryService or
+                type(reference_older_registered_inputs) is not bool or
+                type(complete_registry_catalog_delivery) is not bool or
+                not OptionalAgentLoopRegistryService._stock_registry_catalog_delivery_available(self)):
+            raise ResourceIntegrityFault("selected MCP semantic mirror requires the current stock service")
+        frame = (_RequestPreparationMaterials()
+                 if OptionalAgentLoopRegistryService._stock_gateway_material_preparation_available(self) else None)
+        return ContextExecutionMixin._turn_context_for_preparation(
+            self, execution, loop, catalog, frame=frame,
+            tool_output_byte_limit=tool_output_byte_limit,
+            _reference_older_registered_inputs=reference_older_registered_inputs,
+            _complete_registry_catalog_delivery=complete_registry_catalog_delivery,
+            _mcp_semantic_mirror=True)
+
     def prepare_agent_turn_context_v1(
             self, execution, loop, catalog, *,
-            tool_output_byte_limit=10_000):
+            tool_output_byte_limit=10_000, _reference_older_registered_inputs=False):
+        return ContextExecutionMixin._turn_context_for_preparation(
+            self, execution, loop, catalog, frame=None,
+            tool_output_byte_limit=tool_output_byte_limit,
+            _reference_older_registered_inputs=_reference_older_registered_inputs)
+
+    def _turn_context_for_preparation(
+            self, execution, loop, catalog, *, frame,
+            tool_output_byte_limit=10_000, _reference_older_registered_inputs=False,
+            _complete_registry_catalog_delivery=False, _mcp_semantic_mirror=False):
         execution = self._execution(execution, loop)
         if (isinstance(tool_output_byte_limit, bool)
                 or not isinstance(tool_output_byte_limit, int)
                 or tool_output_byte_limit < 128):
             raise TypeError(
                 "agent context tool output byte limit is invalid")
-        initialization = self.prepare_agent_system_initialization_v1(execution, loop, catalog)
+        if frame is None:
+            initialization = self.prepare_agent_system_initialization_v1(execution, loop, catalog)
+        else:
+            initialization = ContextExecutionMixin._initialization_for_preparation(
+                self, execution, loop, catalog, frame=frame)
         context = self._context(loop)
-        binding, _, _ = self._declared(context)
+        if frame is not None and frame.same(context):
+            binding, compiled, operation = frame.declaration
+        else:
+            binding, compiled, operation = self._declared(context)
         target_ref = _resource_from_payload(binding["llm_input_target_ref"])
         prompt_ref, prompt_prepared, prompt_payload = self._static(context, "optional_agent_prompt")
-        catalog_ref, catalog_prepared, catalog_payload = self._static(context, "optional_agent_tool_catalog")
+        if frame is not None and frame.usable:
+            catalog_ref, catalog_prepared, catalog_payload = frame.catalog
+        else:
+            catalog_ref, catalog_prepared, catalog_payload = self._static(context, "optional_agent_tool_catalog")
         if catalog_ref != loop.tool_catalog_ref:
             raise ResourceIntegrityFault("optional context crossed its exact tool catalog")
         def read_response(ref):
@@ -989,6 +1243,12 @@ class ContextExecutionMixin:
 
         def render_tool_result(action, action_ref):
             result = action.result_metadata
+            if (_complete_registry_catalog_delivery and action.tool_error_ref is None
+                    and result and result.get("kind") == "registry_resource_catalog/v1"):
+                from .registry_catalog_delivery import render_registry_catalog_delivery
+                return render_registry_catalog_delivery(action, _ref_payload(action_ref),
+                    max_bytes=tool_output_byte_limit, tool_names=catalog.tool_names,
+                    located_inputs=initialization.located_inputs)
             if result and result["kind"] == "managed_native_plugin_result/v1":
                 from .managed_output import render_managed_output
                 return render_managed_output(
@@ -998,6 +1258,9 @@ class ContextExecutionMixin:
             if (result and result["kind"] == "workspace_execution/v1"):
                 return dict(
                     result, agent_action_ref=_ref_payload(action_ref))
+            if result and result["kind"] == "registered_file_write/v1":
+                from .owner_stop_read_history import mapped_write_result
+                return mapped_write_result(self, context, execution, compiled, operation, action, result, tool_output_byte_limit)
             if result and result["kind"] == "registered_file_read/v1":
                 return dict(
                     result, content=self._decoded_read(
@@ -1022,12 +1285,30 @@ class ContextExecutionMixin:
                     action.tool_error_ref).metadata
             return result
 
+        older = [] if _reference_older_registered_inputs else None
+        replay_options = ({"selected_registry_catalog_delivery": True}
+                          if _complete_registry_catalog_delivery else {})
+        mirrors = [] if _mcp_semantic_mirror else None
+        if _mcp_semantic_mirror:
+            replay_options["selected_mcp_semantic_mirror"] = True
+        mirror_options = ({"_mcp_semantic_mirror_candidates": mirrors} if _mcp_semantic_mirror else {})
         try:
-            messages = self.mechanical_lifecycle.history_messages(
-                loop, read_response=read_response,
-                render_tool_result=render_tool_result,
-                normal_history_reasoning_replay=(
-                    self._normal_history_reasoning_replay(context, loop)))
+            if _reference_older_registered_inputs:
+                from .mechanical_lifecycle import AgentLoopMechanicalLifecycle
+                if type(self.mechanical_lifecycle) is not AgentLoopMechanicalLifecycle:
+                    raise ResourceIntegrityFault("selected registered input history needs the current stock lifecycle")
+                messages = self.mechanical_lifecycle.history_messages(
+                    loop, read_response=read_response, render_tool_result=render_tool_result,
+                    normal_history_reasoning_replay=self._normal_history_reasoning_replay(
+                        context, loop, selected_registered_input_history=True, **replay_options),
+                    _older_registered_input_candidates=older, **mirror_options)
+            else:
+                messages = self.mechanical_lifecycle.history_messages(
+                    loop, read_response=read_response,
+                    render_tool_result=render_tool_result,
+                    normal_history_reasoning_replay=(
+                        self._normal_history_reasoning_replay(context, loop, **replay_options)),
+                    **mirror_options)
         except Exception as exc:
             raise ResourceIntegrityFault(
                 "optional history lacks exact immutable turn/action facts") from exc
@@ -1038,9 +1319,28 @@ class ContextExecutionMixin:
         # provider before context-pressure compaction has a prior turn to
         # summarize.
         messages = reduce_tool_messages(
-            messages, byte_limit=tool_output_byte_limit)
+            messages, byte_limit=tool_output_byte_limit,
+            **({"preserve_registry_catalog_deliveries": True}
+               if _complete_registry_catalog_delivery else {}),
+            **({"preserve_mcp_semantic_mirrors": True} if _mcp_semantic_mirror else {}))
         messages = bound_tool_result_groups(
-            messages, byte_limit=max(TOOL_BATCH_BYTE_LIMIT, tool_output_byte_limit))
+            messages, byte_limit=max(TOOL_BATCH_BYTE_LIMIT, tool_output_byte_limit),
+            **({"preserve_mcp_semantic_mirrors": True} if _mcp_semantic_mirror else {}))
+        if mirrors:
+            from .mcp_semantic_mirror import select_history_mirrors
+            messages = select_history_mirrors(messages, mirrors,
+                reader_available="read_managed_output" in catalog.tool_names,
+                max_bytes=tool_output_byte_limit,
+                group_byte_limit=max(TOOL_BATCH_BYTE_LIMIT, tool_output_byte_limit))
+        if older:
+            from .registered_input_history import replace_older_registered_input_pages
+            messages = replace_older_registered_input_pages(
+                messages, older, formal_inputs=execution.operation.inputs,
+                located_inputs=initialization.located_inputs, tool_names=catalog.tool_names,
+                input_path=self._input_path, byte_limit=tool_output_byte_limit)
+        from .owner_stop_read_history import retained_owner_stop_reads
+        messages = retained_owner_stop_reads(self, execution, loop, catalog, context,
+            compiled, initialization.located_inputs, messages, tool_output_byte_limit)
         events = self.mechanical_lifecycle.turn_events(loop)
         from cpn.components.request_protocol import validate_llm_request_message_history
         validate_llm_request_message_history(messages)
@@ -1055,47 +1355,74 @@ class ContextExecutionMixin:
             loop, sequence=loop.next_turn_sequence,
             read_response=read_response)
         forced_reason = None
+        pressure_source = None
         if interruption is not None:
-            overlay = self.mechanical_lifecycle.latest_context_overlay(loop)
-            if overlay is None:
+            chain = self.mechanical_lifecycle.context_overlay_chain(loop)
+            consumed = self.mechanical_lifecycle.consumed_length_overlay(
+                loop, interruption, chain=chain)
+            if consumed is None:
                 forced_reason = "response_length"
             else:
-                document = self.mechanical_lifecycle.exact_object_document(
-                    overlay.compaction_ref,
-                    expected_type="agent_context_compaction/v3")
-                if (document.get("trigger_reason") != "response_length"
-                        or document.get(
-                            "interrupted_llm_invocation_attempt_ref")
-                        != _ref_payload(
-                            interruption.llm_invocation_attempt_ref)):
-                    forced_reason = "response_length"
+                pressure_source = chain[-1].compaction_ref
         from .service import PreparedAgentTurnContext
+        payloads = (None if frame is None else
+                    frame.ordered_payloads(context, initialization.located_inputs))
+        if payloads is None:
+            payloads = tuple(self.kernel._read_firing_registered(context, item.resource_ref)
+                             for item in initialization.located_inputs)
         return PreparedAgentTurnContext(loop, execution, initialization, located,
-            tuple(self.kernel._read_firing_registered(context, item.resource_ref) for item in initialization.located_inputs),
+            payloads,
             prior, prior, target, target_ref, self.kernel._firing_prepared(context, target_ref),
             prompt_ref, prompt_prepared, prompt_payload, (), catalog_prepared, catalog_payload,
             canonical_json(messages), canonical_json([_ref_payload(ref) for ref in prior]),
-            forced_compaction_reason=forced_reason)
+            forced_compaction_reason=forced_reason,
+            context_pressure_source_overlay_ref=pressure_source)
 
     def prepared_agent_turn_context_scope_v1(self, prepared_context):
         self._current(prepared_context.loop)
         return nullcontext(prepared_context)
 
-    def _envelope(self, prepared, catalog, *, owner_messages=()):
+    def _envelope(self, prepared, catalog, *, owner_messages=(), owner_input_authority_ref=None):
         prompt = json.loads(prepared.prompt_payload)
+        reentry_prompt = self._owner_reentry_prompt()
+        from cpn.rpnh.ordinary_user_entry import selected_prompt_messages
+        prompt_messages = selected_prompt_messages(
+            self, prepared.execution, prepared.initialization, prepared.target,
+            catalog, prepared.prompt_ref, prepared.loop.tool_catalog_ref,
+            prompt["messages"], located_payloads=prepared.located_payloads,
+            owner_input_authority_ref=owner_input_authority_ref,
+            owner_reentry_prompt=reentry_prompt)
         envelope = materialize_agent_request_envelope(
             model_condition=prepared.target.model_condition,
             max_output_tokens=prepared.target.max_output_tokens,
             system_content=prepared.initialization.payload.decode("utf-8"),
-            prompt_messages=prompt["messages"],
+            prompt_messages=prompt_messages,
             history_messages=json.loads(prepared.prior_turn_messages_payload),
             tool_descriptors=catalog.tool_descriptors,
             source_prompt_ref=_resource_payload(prepared.prompt_ref),
             tool_catalog_ref=_resource_payload(prepared.loop.tool_catalog_ref),
-            owner_reentry_prompt=self._owner_reentry_prompt(),
+            owner_reentry_prompt=reentry_prompt,
             owner_messages=owner_messages)
         self.core.catalog.validate_schema_ref("runtime/llm_request_envelope/v1", envelope)
         return canonical_json(envelope)
+
+
+# Stable original-method identities for the exact private gateway dispatch.
+# Inspect class/instance slots without invoking an overridden descriptor.
+_STOCK_PREPARATION_CONTEXT_METHODS = {
+    name: vars(ContextExecutionMixin)[name] for name in (
+        "_context", "_declared", "_static", "_catalog", "_catalog_for_preparation",
+        "_managed_tool_bindings", "_target", "_normal_history_reasoning_replay",
+        "prepare_agent_system_initialization_v1", "_initialization_for_preparation",
+        "prepare_agent_turn_context_v1", "_turn_context_for_preparation",
+        "prepare_selected_registered_input_history_context_v1", "_input_path")
+}
+_STOCK_PREPARATION_COMPILE = load_compiled_net
+_STOCK_PREPARATION_INITIALIZE = build_agent_system_initialization
+
+def _stock_preparation_context_globals():
+    return (load_compiled_net is _STOCK_PREPARATION_COMPILE
+            and build_agent_system_initialization is _STOCK_PREPARATION_INITIALIZE)
 
 
 __all__ = [

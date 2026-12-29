@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import nullcontext
 import sqlite3
 from typing import Any, Mapping
@@ -654,6 +655,91 @@ def canonical_relation_rows(
             tuple(parameters),
         ).fetchall())
 
+
+def _rel_endpoint_cut(db, view):
+    """One autocommit observation of the existing current Registry read fence."""
+    row = db.execute(
+        "SELECT p.state, (SELECT COALESCE(MAX(ordinal),0) FROM events) AS head, "
+        "(SELECT value FROM registry_meta WHERE key='writer_epoch') AS epoch "
+        "FROM firing_publications p WHERE p.firing_version_id=? "
+        "AND p.invocation_version_id=?",
+        (view.firing_version_id, view.invocation_version_id)).fetchone()
+    if row is None or row["state"] != "PROVISIONAL" or row["epoch"] is None:
+        return None
+    return (int(row["head"]), int(row["epoch"]), row["state"])
+
+
+def _prove_relation_endpoints_same_cut(store, view, rows) -> bool:
+    """Try one narrow full proof; every uncertain case runs the unchanged stock path.
+
+    The relation query and exact output rows were already selected by the
+    original Registry authority. No result or proof survives this call.
+    """
+    if store.read_only or not (3 <= len(rows) <= 80):
+        return False
+    wanted = {}
+    count = 0
+    # This is safe to do in advance only since any malformed row drops back
+    # to original first-error order, including its real per-endpoint gates.
+    try:
+        for row in rows:
+            endpoints = (json.loads(str(row["source_json"])),
+                         json.loads(str(row["target_json"])))
+            for endpoint in endpoints:
+                raw = (endpoint.get("version_id")
+                       if isinstance(endpoint, Mapping) else None)
+                if raw is None:
+                    continue
+                version = str(TypedId.parse(str(raw)))
+                wanted[version] = 1
+                count += 1
+    except (TypeError, ValueError, KeyError):
+        return False
+    if count - len(wanted) < 2:
+        return False
+
+    from ..parent_bound import _bound_signal
+    try:
+        with store.connection_scope() as db:
+            if db.in_transaction:
+                return False
+            if len(wanted) + 4 > db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER):
+                return False
+            db.execute("BEGIN")
+            initial = _rel_endpoint_cut(db, view)
+            if initial is None or initial[0] != view.canonical.through_ordinal:
+                return False
+            # Use the *existing* H7 discriminator, not a different incomplete
+            # marker heuristic. An unknown source keeps the original path.
+            if _bound_signal(db):
+                return False
+            upper = initial[0]
+            exact = store._canonical_member_sql(
+                member_kind="object", member_identity_sql="o.version_id",
+                published_event_sql="published_event.ordinal")
+            ids = ",".join("(?)" for _ in wanted)
+            proof = db.execute(
+                "WITH wanted(version_id) AS (VALUES " + ids + ") "
+                "SELECT w.version_id, EXISTS(SELECT 1 FROM objects o "
+                "JOIN events published_event ON published_event.event_id=o.published_event_id "
+                "WHERE o.version_id=w.version_id AND " + exact + ") AS canonical, "
+                "EXISTS(SELECT 1 FROM objects local WHERE local.version_id=w.version_id) AS physical "
+                "FROM wanted w", (*wanted, upper, upper, upper, upper)).fetchall()
+
+            if (len(proof) != len(wanted)
+                    or any(not (row["canonical"]
+                                 or (row["physical"] and ("object", row["version_id"])
+                                     in view.temporary_members))
+                           for row in proof)):
+                return False
+            db.execute("COMMIT")
+            # Do not compare against the same old SQLite snapshot above. This
+            # fresh autocommit statement sees a newly committed reject/epoch.
+            return _rel_endpoint_cut(db, view) == initial
+    except (sqlite3.Error, TypeError, ValueError, KeyError, AttributeError):
+        return False
+
+
 def relation_rows_for_view(
         store, view: RegistryAuthorityView, *,
         version_id: TypedId | str | None = None,
@@ -702,6 +788,9 @@ def relation_rows_for_view(
             tuple(parameters),
         ).fetchall())
     if isinstance(view, FiringView):
+        if (os.environ.get("RPNH_ENABLE_RELATION_ENDPOINT_BATCH_V1") == "1"
+                and _prove_relation_endpoints_same_cut(store, view, rows)):
+            return rows
         for row in rows:
             try:
                 endpoints = (

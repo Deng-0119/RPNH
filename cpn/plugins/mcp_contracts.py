@@ -14,6 +14,8 @@ from jsonschema import Draft7Validator
 from .api import PluginError, canonical, frozen, json_copy, symbol
 
 DRAFT7 = "http://json-schema.org/draft-07/schema#"
+STRICT_SCHEMA_PROFILE = "strict/v1"
+LEGACY_STDIO_OWNER_REPO_SCHEMA_PROFILE = "legacy_stdio_2025_11_25_owner_repo_headers/v1"
 _SCHEMA_VERSIONS = {
     DRAFT7, "https://json-schema.org/draft-07/schema#",
     "https://json-schema.org/draft/2020-12/schema",
@@ -76,11 +78,39 @@ def native_schema(document: Mapping[str, Any]) -> dict[str, Any]:
     return converted
 
 
+def _selected_input_schema(document, profile):
+    if profile == STRICT_SCHEMA_PROFILE:
+        return native_schema(document)
+    if profile != LEGACY_STDIO_OWNER_REPO_SCHEMA_PROFILE:
+        raise PluginError("mcp_schema_profile_unsupported")
+    # HOST-selected historical stdio transport annotation, never a new
+    # authority or a mutation of the server's complete original descriptor.
+    projected = json_copy(document)
+    if (not isinstance(projected, dict) or projected.get("type") != "object"
+            or not isinstance(projected.get("properties"), dict)):
+        raise PluginError("mcp_legacy_stdio_schema_not_applicable")
+    removed = False
+    for name in ("owner", "repo"):
+        property_schema = projected["properties"].get(name)
+        if isinstance(property_schema, dict) and "x-mcp-header" in property_schema:
+            if (property_schema.get("type") != "string"
+                    or property_schema["x-mcp-header"] != name):
+                raise PluginError("mcp_legacy_stdio_header_annotation_invalid")
+            del property_schema["x-mcp-header"]
+            removed = True
+    if not removed:
+        raise PluginError("mcp_legacy_stdio_schema_not_applicable")
+    # The unmodified original strict converter still rejects every other
+    # unknown keyword, including a nested/non-owner/repo transport annotation.
+    return native_schema(projected)
+
+
 @dataclass(frozen=True, slots=True)
 class SelectedTool:
     """An exact HOST-selected tool document with an explicit local alias."""
     alias: str
     descriptor: Mapping[str, Any]
+    schema_profile: str = STRICT_SCHEMA_PROFILE
     input_schema: Mapping[str, Any] = field(init=False)
     output_schema: Mapping[str, Any] | None = field(init=False)
 
@@ -96,7 +126,7 @@ class SelectedTool:
                 raise PluginError("mcp_execution_metadata_invalid")
             if execution.get("taskSupport", "forbidden") not in ("forbidden", "optional"):
                 raise PluginError("mcp_tasks_not_supported")
-        input_schema = native_schema(doc.get("inputSchema"))
+        input_schema = _selected_input_schema(doc.get("inputSchema"), self.schema_profile)
         output = doc.get("outputSchema")
         output_schema = None if output is None else native_schema(output)
         object.__setattr__(self, "descriptor", frozen(doc))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import http.client
 import ipaddress
 import json
@@ -35,12 +36,20 @@ from ._external_provider_protocol import (
     ChatRequestOptions,
     chat_request_options_from_document,
     normalize_openai_compatible_response,
+    accumulate_openai_chat_sse,
+    load_official_chat_stream_components,
+    ChatStreamIncomplete,
     provider_request_from_envelope,
 )
 from ._external_provider_recovery import (
     ExternalProviderRecoveryConfigError,
     ExternalProviderRecoveryPolicy,
     NO_AUTOMATIC_RETRY_STRATEGY,
+    RETRY_AFTER_RECOVERY_STRATEGY,
+    BACKOFF_RECOVERY_STRATEGY,
+    backoff_delay_seconds,
+    RetryAfterObservation,
+    retry_after_observation,
     recovery_policy_from_document,
 )
 
@@ -246,6 +255,15 @@ def _load_config(
     if any(route.outbound_model != model_condition for route in routes):
         raise AdapterConfigError(
             "external route exact model differs from the selected condition")
+    if request_options.stream_completion_mode is not None:
+        # Explicit private v4 choice, not vendor-name autodetection or public
+        # registered mode. Reject unsupported context before any submission.
+        if routes[0].provider.lower()!="openai":
+            raise AdapterConfigError("stream mode requires an explicitly selected OpenAI Chat route")
+        try:
+            load_official_chat_stream_components()
+        except (ImportError,RuntimeError) as exc:
+            raise AdapterConfigError("stream mode requires the qualified optional official SDK") from exc
     try:
         recovery = recovery_policy_from_document(document.get("recovery"))
     except ExternalProviderRecoveryConfigError as exc:
@@ -314,6 +332,45 @@ def _read_bounded(
             return bytes(payload)
 
 
+def _iter_stream_body(response, connection, *, max_bytes, deadline,
+                      transport_socket, observation):
+    """Same ordinary raw body/deadline/early HTTP EOF contract, but incremental."""
+    count=0
+    while True:
+        remaining=deadline-time.monotonic()
+        if remaining<=0:
+            raise TimeoutError
+        active_socket=transport_socket if transport_socket is not None else connection.sock
+        if active_socket is not None:
+            active_socket.settimeout(remaining)
+        room=max_bytes+1-count
+        if room<=0:
+            raise OverflowError
+        read=getattr(response,"read1",response.read)
+        chunk=read(min(_READ_CHUNK_BYTES,room))
+        if time.monotonic()>=deadline:
+            raise TimeoutError
+        if not chunk:
+            body_remaining=getattr(response,"length",None)
+            if isinstance(body_remaining,int) and body_remaining>0:
+                # Preserve old ordinary incomplete HTTP response distinction.
+                raise http.client.IncompleteRead(b"",body_remaining)
+            observation["http_body_complete"]=True
+            return
+        count+=len(chunk)
+        observation["wire_bytes"]=count
+        if count>max_bytes:
+            raise OverflowError
+        # The physical HTTP body is proved complete at the read boundary,
+        # before handing its last bytes to semantic decoding.
+        physical_complete=getattr(response,"length",None)==0
+        if physical_complete:
+            observation["http_body_complete"]=True
+        yield chunk
+        if physical_complete:
+            return
+
+
 def _remaining_seconds(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -348,6 +405,7 @@ class _ProviderCallResult:
     provider_attempt_id: str
     provider_request_id: str
     detail: Mapping[str, object]
+    retry_after: RetryAfterObservation | None = None
 
 
 def _neutral_failure(
@@ -404,6 +462,23 @@ class ExternalProviderInputPort:
             reasoning_effort: str | None = None,
             before_dispatch: Callable[[str], None] | None = None,
     ) -> None:
+        ExternalProviderInputPort._initialize_private(self, model_condition=model_condition, max_output_tokens=max_output_tokens,
+            timeout_seconds=timeout_seconds, max_response_bytes=max_response_bytes,
+            config_path=config_path, destination_run_root=destination_run_root,
+            reasoning_effort=reasoning_effort, before_dispatch=before_dispatch, peer=None)
+
+    @classmethod
+    def _from_verified_resume(cls, peer, **configuration):
+        from ._route_peer_resume import _VerifiedResumePeers
+        if cls is not ExternalProviderInputPort or type(peer) is not _VerifiedResumePeers:
+            raise TypeError("exact selected resume requires the original private input port")
+        port = cls.__new__(cls)
+        port._initialize_private(**configuration, peer=peer)
+        return port
+
+    def _initialize_private(self, *, model_condition, max_output_tokens, timeout_seconds,
+                            max_response_bytes, config_path, destination_run_root,
+                            reasoning_effort, before_dispatch, peer):
         if before_dispatch is not None and not callable(before_dispatch):
             raise TypeError("before_dispatch must be callable or None")
         self._before_dispatch = before_dispatch
@@ -425,8 +500,14 @@ class ExternalProviderInputPort:
         self._reasoning_effort = config.reasoning_effort
         self._request_options = config.request_options
         self._audit = PrivateAttemptAudit(destination_run_root)
-        active_route_id = self._audit.latest_selected_external_route_id(
-            model_condition=model_condition)
+        if peer is None:
+            active_route_id = self._audit.latest_selected_external_route_id(
+                model_condition=model_condition)
+        else:
+            from ._route_peer_resume import _audit_identity
+            if len(self._routes) != 1 or _audit_identity(self._routes[0].audit_identity()) != peer.own:
+                raise AdapterConfigError("exact private route differs from the verified resume")
+            active_route_id = self._audit._selected_peer_resume_route_id(model_condition, peer)
         if active_route_id is None:
             self._active_route_index = 0
         else:
@@ -472,6 +553,8 @@ class ExternalProviderInputPort:
         self._max_response_bytes = policy['max_response_bytes']
         self._routes = (parsed,)
         self._recovery = recovery_policy_from_document(policy['adapter_profile']['recovery'])
+        if self._recovery.strategy in (RETRY_AFTER_RECOVERY_STRATEGY, BACKOFF_RECOVERY_STRATEGY):
+            raise AdapterConfigError('Retry-After recovery requires private selection')
         self._reasoning_effort = policy['reasoning_effort']
         # Public v1 identity has no request options: retain its legacy wire shape.
         self._request_options = ChatRequestOptions()
@@ -577,6 +660,7 @@ class ExternalProviderInputPort:
         request_id: str | None = None
         transport_phase = "credential_resolution"
         detail: dict[str, object] = {"http_method": method}
+        stream_observation = None
         watch_stop = threading.Event()
         watch_interrupted = threading.Event()
 
@@ -697,11 +781,34 @@ class ExternalProviderInputPort:
                     {"http_status": response.status})
 
                 transport_phase = "response_body"
-                vendor_bytes = _read_bounded(
-                    response, connection, max_bytes=max_response_bytes,
-                    deadline=deadline, transport_socket=transport_socket)
-                response_body_completed = True
-                progress("body_complete", {"byte_count": len(vendor_bytes)})
+                stream_selected=(call_kind=="real_model_call"
+                        and 200<=response.status<300
+                        and self._request_options.stream_completion_mode is not None)
+                if (stream_selected and (response.getheader("Content-Type") or "").split(";",1)[0].strip().lower()=="text/event-stream"):
+                    stream_observation={"http_body_complete":False,"wire_bytes":0}
+                    vendor_bytes = accumulate_openai_chat_sse(
+                        _iter_stream_body(response,connection,max_bytes=max_response_bytes,
+                            deadline=deadline,transport_socket=transport_socket,
+                            observation=stream_observation),
+                        observation=stream_observation,
+                        first_semantic_activity=lambda: progress(
+                            "stream_first_semantic_activity",
+                            {"stream_mode":"openai_chat_sse_v1"}))
+                    # Only the actual original read boundary proves complete
+                    # HTTP. A semantic accumulator can never grant that fact.
+                    if stream_observation.get("http_body_complete") is not True:
+                        raise ChatStreamIncomplete(
+                            "stream_http_body_completion_unobserved")
+                    response_body_completed=True
+                    progress("body_complete",{"byte_count":stream_observation["wire_bytes"]})
+                else:
+                    # Preserve ordinary non-stream/health/error and any complete
+                    # JSON fallback. No stream assumption from untrusted content.
+                    vendor_bytes = _read_bounded(
+                        response, connection, max_bytes=max_response_bytes,
+                        deadline=deadline, transport_socket=transport_socket)
+                    response_body_completed = True
+                    progress("body_complete", {"byte_count": len(vendor_bytes)})
 
             if (watch_interrupted.is_set()
                     or (interruption_requested is not None
@@ -734,6 +841,17 @@ class ExternalProviderInputPort:
                     "retry_eligible": retry_eligible,
                     "recovery_disposition": disposition,
                 })
+                floor = None
+                if (self._recovery.strategy in (RETRY_AFTER_RECOVERY_STRATEGY, BACKOFF_RECOVERY_STRATEGY)
+                        and response_body_completed and retry_eligible
+                        and response.status in {429, 503}):
+                    # The real response is complete. Preserve only a normalized
+                    # timing observation, not the raw header or another request.
+                    floor = retry_after_observation(
+                        response.headers.get_all("Retry-After"),
+                        received_monotonic=time.monotonic(),
+                        received_utc=datetime.now(timezone.utc))
+                    detail["retry_after"] = floor.as_diagnostic()
                 self._audit.provider_attempt_finished(
                     attempt, route=route_audit,
                     provider_attempt_id=provider_attempt_id,
@@ -742,7 +860,7 @@ class ExternalProviderInputPort:
                     external_request_id=request_id, detail=detail)
                 return _ProviderCallResult(
                     None, outcome, provider_attempt_id, provider_request_id,
-                    dict(detail))
+                    dict(detail), floor)
 
             transport_phase = "response_normalization"
             try:
@@ -766,7 +884,9 @@ class ExternalProviderInputPort:
                     provider_attempt_id=provider_attempt_id,
                     provider_request_id=provider_request_id,
                     call_kind=call_kind, outcome=outcome,
-                    external_request_id=request_id, detail=detail)
+                    external_request_id=request_id,
+                    detail=({**detail,"stream_completion_observation":stream_observation}
+                            if stream_observation is not None else detail))
                 return _ProviderCallResult(
                     None, outcome, provider_attempt_id, provider_request_id,
                     dict(detail))
@@ -786,7 +906,9 @@ class ExternalProviderInputPort:
                     provider_attempt_id=provider_attempt_id,
                     provider_request_id=provider_request_id,
                     call_kind=call_kind, outcome=outcome,
-                    external_request_id=request_id, detail=detail)
+                    external_request_id=request_id,
+                    detail=({**detail,"stream_completion_observation":stream_observation}
+                            if stream_observation is not None else detail))
                 return _ProviderCallResult(
                     None, outcome, provider_attempt_id, provider_request_id,
                     dict(detail))
@@ -801,7 +923,9 @@ class ExternalProviderInputPort:
                 provider_attempt_id=provider_attempt_id,
                 provider_request_id=provider_request_id,
                 call_kind=call_kind, outcome="response_returned",
-                external_request_id=request_id, detail=detail)
+                external_request_id=request_id,
+                detail=({**detail,"stream_completion_observation":stream_observation}
+                        if stream_observation is not None else detail))
             return _ProviderCallResult(
                 response_bytes, "response_returned", provider_attempt_id,
                 provider_request_id, dict(detail))
@@ -815,9 +939,20 @@ class ExternalProviderInputPort:
             category = "owner_interrupted"
         except Exception as caught:
             failure_exception = caught
+            if (stream_observation is not None
+                    and stream_observation.get("http_body_complete") is True):
+                response_body_completed = True
             if watch_interrupted.is_set():
                 category = "owner_interrupted"
                 outcome = "owner_interrupted"
+            elif isinstance(caught,ChatStreamIncomplete) and response_body_completed:
+                # The original physical response is completely observed but
+                # the newly selected stream protocol did not supply a valid
+                # final choice. Preserve the existing complete-body protocol
+                # rejection disposition, not an invented physical interruption.
+                transport_phase = "response_normalization"
+                category = "response_protocol_invalid"
+                outcome = "protocol_failure"
             else:
                 category = _exception_category(caught)
                 if (call_kind == "real_model_call"
@@ -878,7 +1013,9 @@ class ExternalProviderInputPort:
             provider_attempt_id=provider_attempt_id,
             provider_request_id=provider_request_id,
             call_kind=call_kind, outcome=outcome,
-            external_request_id=request_id, detail=detail)
+            external_request_id=request_id,
+            detail=({**detail,"stream_completion_observation":stream_observation}
+                    if stream_observation is not None else detail))
         if outcome == "owner_interrupted":
             raise LLMInputPortInterrupted(
                 submission_state=submission_state)
@@ -1119,17 +1256,110 @@ class ExternalProviderInputPort:
             probe_succeeded = False
             probe_budget_exhausted = False
             probe_dispatch_refused = False
+            retry_after_exceeds_window = False
+            backoff_exceeds_window = False
+            retry_after_waits: list[dict[str, object]] = []
+            backoff_waits: list[dict[str, object]] = []
+            current_floor = result.retry_after
+            floor_provider = result.provider_attempt_id
+
+            def current_recovery_detail() -> dict[str, object]:
+                detail: dict[str, object] = {
+                    "route": route.audit_identity(),
+                    "probe_attempts": probe_attempts,
+                    "probe_succeeded": probe_succeeded,
+                    "probe_budget_exhausted": probe_budget_exhausted,
+                }
+                if retry_after_waits:
+                    detail["retry_after_waits"] = list(retry_after_waits)
+                if backoff_waits:
+                    detail["backoff_waits"] = list(backoff_waits)
+                return detail
+
             for _probe_ordinal in range(
                     self._recovery.max_probe_attempts):
                 if time.monotonic() >= probe_deadline:
                     probe_budget_exhausted = True
                     break
+                use_floor = current_floor is not None and current_floor.has_floor
+                use_backoff = (not use_floor
+                               and self._recovery.strategy == BACKOFF_RECOVERY_STRATEGY)
+                if use_floor or use_backoff:
+                    started = time.monotonic()
+                    if use_floor:
+                        floor_at = current_floor.not_before_monotonic
+                        note: dict[str, object] = {
+                            "source_provider_attempt_id": floor_provider,
+                            **current_floor.as_diagnostic(),
+                        }
+                        waits = retry_after_waits
+                    else:
+                        delay = backoff_delay_seconds(self._recovery, _probe_ordinal)
+                        floor_at = started + delay
+                        note = {
+                            "source_provider_attempt_id": floor_provider,
+                            "probe_ordinal": _probe_ordinal,
+                            "requested_seconds": delay,
+                        }
+                        if current_floor is not None:
+                            note["source_retry_after_status"] = current_floor.status
+                        waits = backoff_waits
+                    # No attempt identity, reservation, socket or extra
+                    # thread is created while waiting for this next probe.
+                    while True:
+                        if (interruption_requested is not None
+                                and interruption_requested()):
+                            note["outcome"] = "owner_interrupted_before_probe"
+                            note["waited_seconds"] = time.monotonic() - started
+                            waits.append(note)
+                            route_recovery.append(current_recovery_detail())
+                            # This describes the next diagnostic that was never
+                            # submitted, without erasing original formal evidence.
+                            interrupted_state = (
+                                "submission_unknown"
+                                if last_formal_result is not None
+                                and last_formal_result.outcome == "submission_unknown"
+                                else "not_submitted")
+                            self._audit.finish_external_invocation(
+                                attempt, outcome="owner_interrupted",
+                                detail={
+                                    **invocation_detail(recovery_reason="owner_interrupted"),
+                                    "submission_state": interrupted_state,
+                                })
+                            raise LLMInputPortInterrupted(
+                                submission_state=interrupted_state)
+                        now = time.monotonic()
+                        if now >= probe_deadline:
+                            probe_budget_exhausted = True
+                            note["outcome"] = "existing_probe_budget_exhausted"
+                            break
+                        if floor_at is None or floor_at >= probe_deadline:
+                            if use_floor:
+                                retry_after_exceeds_window = True
+                                note["outcome"] = "retry_after_exceeds_probe_window"
+                            else:
+                                backoff_exceeds_window = True
+                                note["outcome"] = "local_backoff_exceeds_probe_window"
+                            break
+                        remaining = floor_at - now
+                        if remaining <= 0:
+                            note["outcome"] = ("floor_met_before_probe" if use_floor
+                                               else "backoff_met_before_probe")
+                            break
+                        time.sleep(min(0.05, remaining, probe_deadline - now))
+                    note["waited_seconds"] = time.monotonic() - started
+                    waits.append(note)
+                    current_floor = None  # one satisfied observation, not a global delay
+                    if probe_budget_exhausted or retry_after_exceeds_window or backoff_exceeds_window:
+                        break
                 probe_result = perform(
                     body=_probe_request(
                         route, self._reasoning_effort, self._request_options),
                     call_kind="health_probe",
                     deadline=probe_deadline)
                 probe_attempts += 1
+                current_floor = probe_result.retry_after
+                floor_provider = probe_result.provider_attempt_id
                 if probe_result.detail.get("failure_category") == "dispatch_refused":
                     # Local reservation failure is terminal, including while
                     # diagnosing a prior unknown formal submission. Do not call
@@ -1139,18 +1369,21 @@ class ExternalProviderInputPort:
                 if probe_result.response_bytes is not None:
                     probe_succeeded = True
                     break
-            route_recovery.append({
-                "route": route.audit_identity(),
-                "probe_attempts": probe_attempts,
-                "probe_succeeded": probe_succeeded,
-                "probe_budget_exhausted": probe_budget_exhausted,
-            })
+            route_recovery.append(current_recovery_detail())
             if probe_dispatch_refused:
                 final_recovery_reason = "dispatch_reservation_refused"
                 final_failure_code = "external_dispatch_reservation_refused"
                 break
             if not probe_succeeded:
-                if probe_budget_exhausted:
+                if retry_after_exceeds_window:
+                    # The actual clock did not exhaust the existing window.
+                    # Preserve the last formal's original neutral classification/code.
+                    final_recovery_reason = "retry_after_exceeds_probe_window"
+                elif backoff_exceeds_window:
+                    # No attempt was made and the existing clock need not
+                    # have expired. Preserve the original formal disposition.
+                    final_recovery_reason = "local_backoff_exceeds_probe_window"
+                elif probe_budget_exhausted:
                     final_recovery_reason = "health_probe_budget_exhausted"
                     final_failure_code = (
                         "external_health_probe_budget_exhausted")

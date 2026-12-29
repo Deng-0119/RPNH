@@ -257,7 +257,8 @@ class RunOwner:
     """Execution-owning host, never instantiated by an observer/client."""
 
     def __init__(self, core, registration, identity, publication, original_input_ref,
-                 principal_ref, task_round_ref, bootstrap_ref, schema_gateway, budgets):
+                 principal_ref, task_round_ref, bootstrap_ref, schema_gateway, budgets, *,
+                 preserve_submission_rejection=False):
         self._core = core
         self.registration = registration
         self.identity = identity
@@ -272,9 +273,33 @@ class RunOwner:
         self.admission_paused = False
         self.host_execution_bindings = None
         from .owner_commands import OwnerControl
-        self.control = OwnerControl(self)
+        self.control = OwnerControl(
+            self, preserve_submission_rejection=preserve_submission_rejection)
 
     def command(self, name, arguments, *, command_id, collaboration_action=None, session=None):
+        from . import stable_frontend_messages as stable_messages
+        selected = self.control.stable_message_session is not None
+        if name in {"stable_message_prepare", "stable_message_submit", "stable_message_receipt"}:
+            if not selected:
+                raise ValueError("selected ordinary message profile is unavailable")
+            try:
+                if name == "stable_message_submit":
+                    return stable_messages.submit(self.control, arguments, command_id)
+                if stable_messages.reserved_id(command_id):
+                    raise ValueError("selected message command namespace is reserved")
+                return (stable_messages.prepare(self.control, arguments)
+                        if name == "stable_message_prepare"
+                        else stable_messages.receipt(self.control, arguments))
+            except (ValueError, TypeError, KeyError):
+                return {"status": "REJECTED_OR_UNKNOWN",
+                        "reason": "The exact selected message intent or original evidence was rejected or unavailable."}
+            except Exception:
+                # Commit/transport failure can be after an effect. Never turn
+                # it into a first-write grant, retry or raw private exception.
+                return {"status": "UNKNOWN",
+                        "reason": "The original selected owner outcome is unavailable."}
+        if selected and stable_messages.reserved_id(command_id):
+            raise ValueError("selected message command namespace is reserved")
         if name == "prepare_material_disable_plan":
             from .material_availability import prepare_material_disable_plan
             return prepare_material_disable_plan(self, arguments, command_id,
@@ -581,15 +606,26 @@ def start_run(module: ModuleDeclaration, registration: Registration, *,
               resource_inputs: Mapping[str, OwnerInput] | None = None,
               inventory_input: OwnerInput | None = None,
               catalog=None, host_execution_bindings=None,
-              configuration_sources=None, pn_validation=None) -> RunOwner:
+              configuration_sources=None, pn_validation=None,
+              _selected_reuse_ingress=None,
+              preserve_submission_rejection: bool = False,
+              _direct_user_entry_bootstrap: bool = False,
+              registry_bootstrap_command_storage: str = "plain") -> RunOwner:
     """Create one fresh writer lineage from the shared human/AI declaration.
 
     HOST implementations are explicitly trusted Registration callables; JSON
     carries their keys only. Inputs are owner-supplied schema-valid bytes and
     are immutable registered resources. No submitted request is rewritten.
+    The trusted HOST can explicitly keep negative submissions audit-only on
+    this fresh run. Normal drained same-generation owner resume restores that
+    immutable choice; recovery and generation-changing entries remain separate.
     """
     from cpn.update_context import reject_candidate_runtime
     reject_candidate_runtime()
+    from .registry._event_store.catalog_command_storage import require_fresh_catalog_storage_profile
+    require_fresh_catalog_storage_profile(registry_bootstrap_command_storage)
+    if type(preserve_submission_rejection) is not bool:
+        raise TypeError("owner message selection requires an explicit boolean")
     if not isinstance(task_input, OwnerInput) or not isinstance(budgets, ModuleBudgetDeclaration):
         raise TypeError("start_run requires explicit typed owner input and budget data")
     if not command_id or not owner_statement or not owner_name or not model_condition:
@@ -612,13 +648,29 @@ def start_run(module: ModuleDeclaration, registration: Registration, *,
                 or not port.minimum <= len(values) <= port.maximum):
             raise ValueError("owner entry bundle differs from declared schema/quantity")
         input_bundles[key] = values
+    if _selected_reuse_ingress is not None:
+        from .workflow_reuse_ingress import _ResolvedIngress
+        if (type(_selected_reuse_ingress) is not _ResolvedIngress
+                or set(input_bundles) != {"request"}
+                or len(input_bundles["request"]) != 1
+                or input_bundles["request"][0] is not _selected_reuse_ingress.owner_input
+                or task_input is _selected_reuse_ingress.owner_input):
+            raise ValueError("selected reuse observation crossed its exact resolved request input")
     resource_inputs = {} if resource_inputs is None else dict(resource_inputs)
     resource_symbols = {lease.name for lease in compiled.symbolic.lease_identities if lease.kind == "resource"}
     if set(resource_inputs) != resource_symbols:
         raise ValueError("owner resource inputs must bind exact declared resource lease symbols")
+    if type(_direct_user_entry_bootstrap) is not bool:
+        raise ValueError("private direct user entry requires bool")
+    if _direct_user_entry_bootstrap and (
+            entry_inputs.get("request") is not task_input
+            or inventory_input is not None or resource_inputs or _selected_reuse_ingress is not None
+            or len(input_bundles["request"]) != 1):
+        raise ValueError("direct user entry must preserve the exact accepted original and sole entry")
     # Optional libraries supply their schema/type data explicitly at HOST
     # startup; Core does not import or discover those libraries itself.
-    core = _RegistryCore(Path(run_dir), create=True, catalog=catalog)
+    core = _RegistryCore(Path(run_dir), create=True, catalog=catalog,
+                         _fresh_catalog_command_storage=registry_bootstrap_command_storage)
     identity = _bootstrap_identity(core, NativeBootstrapManifest(tuple(budgets.protocol_versions)))
     bootstrap = _version_from_payload(json.loads(core.event_store.get_meta("bootstrap_command_ref")))
     registration.bind_schema_catalog(core.catalog)
@@ -660,7 +712,11 @@ def start_run(module: ModuleDeclaration, registration: Registration, *,
             media_type="application/json", content_schema_ref=value.schema_id,
             content_schema_authority_ref=(None if value.schema_id in PROTECTED_SCHEMA_REFS
                                           else gateway.schema_refs[value.schema_id]),
-            summary=value.summary, lifetime_ref=bootstrap, idempotency_key=key))
+            summary=value.summary, lifetime_ref=bootstrap, idempotency_key=key,
+            **({"extensions": _selected_reuse_ingress.publication_extension()}
+               if (_selected_reuse_ingress is not None
+                   and key == f"{command_id}:entry:request:0"
+                   and value is _selected_reuse_ingress.owner_input) else {})))
 
     original = publish_input(task_input, f"{command_id}:original-input")
     inventory = original if inventory_input is None else publish_input(
@@ -676,7 +732,11 @@ def start_run(module: ModuleDeclaration, registration: Registration, *,
                                 *((inventory.as_version_ref(),) if inventory != original else ()),
                                 *(r.as_version_ref() for bundle in inputs.values() for r in bundle),
                                 *(r.as_version_ref() for r in resource_refs.values())),
-        selected_choices={"module": compiled.source.name}, effective_sequence=1,
+        selected_choices={"module": compiled.source.name,
+            **({"ordinary_user_request_origin": "explicit_human_basic/v1",
+                "ordinary_user_request_entry": canonical_json(
+                    ref_payload(inputs["request"][0].as_version_ref())).decode("utf-8")}
+                if _direct_user_entry_bootstrap else {})}, effective_sequence=1,
         supersedes_ref=None, idempotency_key=f"{command_id}:scope")
     operations = publish_module_operations(core, compiled, registration,
         gateway.schema_refs, idempotency_key=f"{command_id}:operations")
@@ -702,8 +762,15 @@ def start_run(module: ModuleDeclaration, registration: Registration, *,
     manifest = publish_module_budgets(core, publication, inventory_ref=inventory,
         inventory_schema_id=(task_input.schema_id if inventory_input is None
             else inventory_input.schema_id), declaration=budgets)
+    if preserve_submission_rejection:
+        from .owner_commands import _MESSAGE_PROFILE_META, _MESSAGE_PROFILE_PRESERVE
+        if core.event_store.get_or_create_meta(
+                _MESSAGE_PROFILE_META, _MESSAGE_PROFILE_PRESERVE
+        ) != _MESSAGE_PROFILE_PRESERVE:
+            raise ValueError("fresh run contains a different owner message policy")
     owner = RunOwner(core, registration, identity, publication, original,
-                     principal, task_round, bootstrap, gateway, budgets)
+                     principal, task_round, bootstrap, gateway, budgets,
+                     preserve_submission_rejection=preserve_submission_rejection)
     owner.host_execution_bindings = host_execution_bindings
     owner.authority_decision_ref = decision
     # An explicitly trusted HOST may publish its optional application's
@@ -746,13 +813,24 @@ def resume_run(
             or ((checkpoint_version_id is None)
                 != (reopen_reason is None))):
         raise TypeError("resume_run requires registration and exact model")
-    from .registry.run_authority import current_run_execution_authority
+    from .registry.run_authority import current_run_execution_authority, RunReadCut
+    from .owner_commands import _read_message_resume_profile
     destination = Path(run_dir)
     preflight = _RegistryCore(
         destination, create=False, read_only=True, catalog=catalog)
+    preserve_submission_rejection = _read_message_resume_profile(preflight)
+    message_profile_cut = (RunReadCut.capture(preflight)
+                           if preserve_submission_rejection else None)
     _preflight_authority_ref, preflight_current = current_run_execution_authority(
         preflight, _ResourceServiceKernel(preflight),
-        expected_model_condition=model_condition)
+        expected_model_condition=model_condition,
+        view=None if message_profile_cut is None else message_profile_cut.view)
+    if preserve_submission_rejection and (
+            checkpoint_version_id is not None or _material_recovery_scope is not None
+            or preflight_current["status"] != "stopped_by_owner"
+            or preflight_current["terminal_evidence_ref"] is not None):
+        raise ValueError(
+            "owner message selection profile requires a normal drained owner stop; no writer opened")
     registration.bind_schema_catalog(preflight.catalog)
     material = _load_resume_material(preflight, registration, require_tool_environment=True)
     # Recovery classification may need the trusted executor contract before a
@@ -939,11 +1017,36 @@ def resume_run(
             db.execute("UPDATE registry_meta SET value=? WHERE key='writer_epoch'",
                        (str(core.writer_epoch),))
             db.commit()
+    elif message_profile_cut is not None:
+        # This selected entry has reached the original drained owner-stop check.
+        # Retain the same physical head and original generation while taking
+        # the ordinary writer fence. Do not use the generic recover/reopen path.
+        message_profile_cut.assert_unchanged(preflight)
+        core = _RegistryCore(destination, create=False, catalog=catalog,
+                             writer_epoch=message_profile_cut.writer_epoch)
+        core.writer_epoch = core.event_store.rotate_writer(
+            expected_epoch=message_profile_cut.writer_epoch)
     else:
         core = _RegistryCore(destination, create=False, catalog=catalog)
     kernel = _ResourceServiceKernel(core)
-    current_run_execution_authority(
-        core, kernel, expected_model_condition=model_condition)
+    if message_profile_cut is None:
+        current_run_execution_authority(
+            core, kernel, expected_model_condition=model_condition)
+    else:
+        current_cut = RunReadCut.capture(core)
+        current_ref, current = current_run_execution_authority(
+            core, kernel, expected_model_condition=model_condition,
+            view=current_cut.view)
+        if (current_cut.physical_head != message_profile_cut.physical_head
+                or current_cut.writer_epoch != message_profile_cut.writer_epoch + 1
+                or current_cut.task_id != message_profile_cut.task_id
+                or current_cut.native_run_ref != message_profile_cut.native_run_ref
+                or core.branch_id != preflight.branch_id
+                or current_ref != _preflight_authority_ref
+                or current != preflight_current
+                or not _read_message_resume_profile(core)):
+            raise ValueError("owner message selection profile or run changed after read-only preflight")
+        current_cut.assert_unchanged(core)
     executable, structure, _marking = hydrate_module_runtime(core)
     if (executable.net_ref != material.executable.net_ref
             or executable.team_design_root_ref
@@ -965,7 +1068,7 @@ def resume_run(
         core, registration, material.identity, None,
         material.original_input_ref, material.principal_ref,
         material.task_round_ref, material.bootstrap_ref, gateway,
-        material.budgets)
+        material.budgets, preserve_submission_rejection=preserve_submission_rejection)
     owner.host_execution_bindings = host_execution_bindings
     if checkpoint_recoveries:
         for ordinal, (kind, item) in enumerate(checkpoint_recoveries):
@@ -981,6 +1084,17 @@ def resume_run(
                 owner.recover_completed_firing(
                     item, command_id=command_id)
             else:
+                from .registry.firing_recovery import (
+                    _pre_agent_workspace_checkpoint_supersession_only,
+                )
+                if (selected_checkpoint is not None
+                        and _pre_agent_workspace_checkpoint_supersession_only(
+                            core, kernel, registration, item,
+                            preflight_run=preflight_current)):
+                    # The explicitly selected checkpoint will supersede this
+                    # exact unfinished root atomically. It never obtained an
+                    # AgentLoop/private view; there is no old result to settle.
+                    continue
                 owner.recover_interrupted_firing(
                     item, command_id=command_id)
     elif recovery is not None:

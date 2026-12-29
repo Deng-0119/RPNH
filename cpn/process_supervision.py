@@ -6,6 +6,7 @@ results, grant authority, retry commands, or change the target environment.
 from __future__ import annotations
 
 import ctypes
+from dataclasses import dataclass
 import errno
 import json
 import os
@@ -14,12 +15,110 @@ import selectors
 import subprocess
 import sys
 import time
+from types import ModuleType
+
+
+_STARTUP_STAGES = (
+    "descriptor-read", "subreaper-setup", "proc-children-view",
+    "signal-setup", "target-start",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _StartupDiagnostic:
+    stage: str
+    errno: int | None
+
+
+def _parse_startup_tail(tail):
+    # Called only after the original non-ready branch consumed E. The valid
+    # remainder is version, stage, flag and uint32 errno, exactly seven bytes.
+    if type(tail) is not bytes or len(tail) != 7:
+        return None
+    version, stage, known = tail[:3]
+    number = int.from_bytes(tail[3:], "big")
+    if (version != 1 or not 1 <= stage <= len(_STARTUP_STAGES)
+            or known not in (0, 1)
+            or (known == 0 and number != 0)
+            or (known == 1 and not 1 <= number <= 65535)):
+        return None
+    return _StartupDiagnostic(_STARTUP_STAGES[stage - 1],
+                              number if known else None)
+
+
+def _read_startup_diagnostic(report_fd):
+    # A ready first byte alone does not establish availability of the tail.
+    # Observe once, without waiting, and allow one extra byte to reject an
+    # overlong frame in the same read. Failure or a partial frame remains the
+    # original generic startup failure. Restore the existing descriptor mode.
+    try:
+        blocking = os.get_blocking(report_fd)
+        if blocking:
+            os.set_blocking(report_fd, False)
+        try:
+            tail = os.read(report_fd, 8)
+        finally:
+            if blocking:
+                os.set_blocking(report_fd, True)
+        return _parse_startup_tail(tail)
+    except BaseException:
+        return None
 
 
 class ProcessStartError(OSError):
-    def __init__(self, code):
+    def __init__(self, code, *, startup_diagnostic=None):
         self.code = code
+        self._startup_diagnostic = (
+            startup_diagnostic if type(startup_diagnostic) is _StartupDiagnostic
+            and type(code) is str and code == "local_process_unavailable"
+            and type(startup_diagnostic.stage) is str
+            and startup_diagnostic.stage in _STARTUP_STAGES
+            and (startup_diagnostic.errno is None
+                 or type(startup_diagnostic.errno) is int
+                 and 1 <= startup_diagnostic.errno <= 65535) else None)
         super().__init__(code)
+
+    @property
+    def startup_diagnostic(self):
+        return self._startup_diagnostic
+
+
+def startup_diagnostic_message(error):
+    """Only the current direct error or its existing explicit typed cause."""
+    for _ in range(3):
+        if type(error) is ProcessStartError:
+            item = error.startup_diagnostic
+            if item is None:
+                return None
+            number = "" if item.errno is None else f" errno={item.errno}"
+            return (f"RPNH owned process startup: step={item.stage}{number}; "
+                    "original launch error retained.")
+        # No arbitrary wrapper, ambient context, exception text, late log,
+        # or import of another component to obtain diagnostic authority.
+        allowed = False
+        for module_name, class_name in (
+                ("cpn.components.tool_executors", "RuntimeEnvironmentFrameworkFault"),
+                ("cpn.plugins.worker", "WorkerFailure")):
+            module = sys.modules.get(module_name)
+            if (type(module) is ModuleType
+                    and type(error) is vars(module).get(class_name)):
+                allowed = True
+                break
+        if not allowed:
+            return None
+        error = error.__cause__
+    return None
+
+
+def write_startup_diagnostic(error):
+    """Best effort on the existing local human diagnostic stream only."""
+    try:
+        message = startup_diagnostic_message(error)
+        if message is not None:
+            sys.stderr.write(message + "\n")
+            sys.stderr.flush()
+    except BaseException:
+        pass
 
 
 class ProcessCleanupError(RuntimeError):
@@ -60,6 +159,7 @@ class SupervisedProcess:
         self._process = process
         self._report_fd = report_fd
         self.started = False
+        self._startup_error_marker_seen = False
         self.cleanup_complete = False
         self.had_live_descendants = False
 
@@ -87,6 +187,11 @@ class SupervisedProcess:
         if self._report_fd is None:
             return
         try:
+            # Once E was consumed on the non-ready branch, its residue is
+            # never a cleanup marker (including an invalid/partial frame).
+            # The original wait/stop and report descriptor close still occur.
+            if self._startup_error_marker_seen:
+                return
             value = os.read(self._report_fd, 8)
             # A startup interruption can leave the ready marker unread.
             if value.startswith(b"R"):
@@ -141,8 +246,14 @@ def _wait_started(process, *, deadline, interrupted):
             if remaining is not None and remaining <= 0:
                 raise ProcessStartError("timeout")
             if ready.select(0.05 if remaining is None else min(remaining, 0.05)):
-                if os.read(process._report_fd, 1) != b"R":
-                    raise ProcessStartError("local_process_unavailable")
+                marker = os.read(process._report_fd, 1)
+                if marker != b"R":
+                    diagnostic = None
+                    if marker == b"E":
+                        process._startup_error_marker_seen = True
+                        diagnostic = _read_startup_diagnostic(process._report_fd)
+                    raise ProcessStartError("local_process_unavailable",
+                                            startup_diagnostic=diagnostic)
                 process.started = True
                 return
 

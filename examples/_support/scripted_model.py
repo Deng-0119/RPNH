@@ -6,6 +6,8 @@ import re
 import sys
 from typing import Any, Iterable
 
+from cpn.rpnh.response_protocol import canonicalize_llm_response_payload
+
 
 class _NeedLocatedInput(RuntimeError):
     pass
@@ -195,12 +197,11 @@ def main() -> int:
             "name": "complete_interaction",
             "arguments": "{}",
         }))
-        json.dump({
+        sys.stdout.buffer.write(canonicalize_llm_response_payload({
             "protocol": "llm_response_envelope/v1",
             "tool_calls": calls,
             "finish_reason": "tool_calls",
-        }, sys.stdout, ensure_ascii=True, allow_nan=False,
-            sort_keys=True, separators=(",", ":"))
+        }))
         return 0
     try:
         path, description, content = _content(request)
@@ -216,9 +217,7 @@ def main() -> int:
             }],
             "finish_reason": "tool_calls",
         }
-        json.dump(
-            response, sys.stdout, ensure_ascii=True, allow_nan=False,
-            sort_keys=True, separators=(",", ":"))
+        sys.stdout.buffer.write(canonicalize_llm_response_payload(response))
         return 0
     port = _output_port(texts)
     response = {
@@ -240,9 +239,7 @@ def main() -> int:
         }],
         "finish_reason": "tool_calls",
     }
-    json.dump(
-        response, sys.stdout, ensure_ascii=True, allow_nan=False,
-        sort_keys=True, separators=(",", ":"))
+    sys.stdout.buffer.write(canonicalize_llm_response_payload(response))
     return 0
 
 

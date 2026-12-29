@@ -17,12 +17,17 @@ from .agent_tasks import (
     run_agent_task,
 )
 from .agent_workflows import AgentWorkflowGraph
+from .basic_terminal import main_status_projection, selected_profile_status
+from .context_plan import ContextPlan, GUIDED, checked_guidance, guidance_block
+from .ordinary_selected_files import SelectedLocalTextInput
 from .registry._registry import _RegistryCore
 from .registry.identities import TypedId
 from .registry.main_thread import MainThreadRegistry
 from .registry.main_thread_history import MainThreadReadCut
 from .registry.models import VersionRef
-from .task_control import TaskControl, TaskHandle, owner_socket_path
+from .task_control import (
+    TaskControl, TaskHandle, inspect_task_inventory, owner_socket_path,
+)
 from .user_config import profile_for_path
 
 
@@ -74,6 +79,42 @@ class MainSessionPaused(MainSessionInterrupted):
 
 class MainSessionExecutionFailed(MainSessionInterrupted):
     """The child returned without terminal Registry result authority."""
+
+
+def _selected_adapter_primary_suffix(result) -> str:
+    """Use only the safe, current ordinary owner result, not private audit."""
+    records = result.get("adapter_protocol_rejections")
+    if not isinstance(records, list):
+        return ""
+    from cpn.rpnh.llm_contracts import (
+        _OPTIONAL_PRE_RETURN_PROTOCOL_CODES, _OPTIONAL_PRE_RETURN_PHASES,
+    )
+    messages = []
+    for record in records:
+        if (not isinstance(record, dict)
+                or record.get("phase") not in _OPTIONAL_PRE_RETURN_PHASES.values()
+                or not isinstance(record.get("error_code"), str)
+                or record["error_code"] not in _OPTIONAL_PRE_RETURN_PROTOCOL_CODES
+                or record.get("adapter_submission_state") != "response_observed"
+                or record.get("canonical_response") != "not_returned_by_this_call"
+                or record.get("registered_raw_and_provider_closure") != "not-established"):
+            continue
+        ref = record.get("attempt_ref")
+        if not isinstance(ref, dict) or ref.get("entity_type") != "llm_invocation_attempt/v1":
+            continue
+        version = ref.get("version_id")
+        if not isinstance(version, str):
+            continue
+        try:
+            attempt = TypedId.parse(version, expected="llm_invocation_attempt_version")
+        except (TypeError, ValueError):
+            continue
+        messages.append(f"{record['phase']}: {record['error_code']} (attempt {attempt})")
+    if not messages:
+        return ""
+    return ("; selected adapter protocol rejection before canonical return: "
+            + "; ".join(messages)
+            + ". Registered raw and provider closure are not established by this observation")
 
 
 def render_main_decision(
@@ -141,7 +182,7 @@ def parse_main_decision(
 def _main_prompt(
         history: tuple[tuple[str, str], ...], user_text: str, *,
         required_task_kind: str | None = None, native_operations=(),
-        history_message_limit: int = 20,
+        history_message_limit: int = 20, guidance: str = "",
 ) -> str:
     if (isinstance(history_message_limit, bool)
             or not isinstance(history_message_limit, int)
@@ -166,9 +207,19 @@ def _main_prompt(
             "and another LLM node to interpret the result. Native nodes execute no model. Graphs containing "
             "native nodes cannot contain feedback in this API version. Do not invent installed operations.\n"
             + json.dumps(native_operations, ensure_ascii=False, sort_keys=True))
-    return f"""You are the one and only agent in the RPNH main session and the
-Designer for any workflow you create.
-Answer the user directly when no independent execution object is needed.
+    if required_task_kind == "workflow_plan":
+        launch_guidance = """This request explicitly asks for a typed workflow proposal only.
+The task-shaped object below is a proposed workflow for human review, not a
+request to launch an independent execution object. Return a complete workflow
+graph with a nonempty supplemental Designer brief in task.prompt. Do not return
+null or single_agent. The independent workflow child will not be launched from
+this proposal turn. This is not a global read-only or permissions mode; follow
+the original Main turn's selected tools and authority. Do not claim the
+proposed workflow has run, or treat its draft as approval for future execution.
+Put detailed responsibilities in the proposed workflow node instructions."""
+        decision_shapes = "Return exactly one JSON object, without Markdown, using the workflow shape:"
+    else:
+        launch_guidance = f"""Answer the user directly when no independent execution object is needed.
 When actual work should run independently, request exactly one child object:
 either a single_agent or a graph-shaped workflow. The child will receive its
 own Registry, PetriNet and owner channel. {requirement}
@@ -177,7 +228,13 @@ RPNH will deterministically give the child the exact current user message as
 its authoritative task input, followed by task.prompt as a supplemental
 Designer execution brief. Do not copy, summarize, or replace the current user
 message inside task.prompt, including any embedded dossier. Put detailed role
-responsibilities in the single-agent instruction or workflow node instructions.
+responsibilities in the single-agent instruction or workflow node instructions."""
+        decision_shapes = """Return exactly one JSON object, without Markdown, using one of these shapes:
+{"reply":"text","task":null}
+{"reply":"text","task":{"kind":"single_agent","prompt":"task","instruction":"agent responsibility"}}"""
+    return f"""You are the one and only agent in the RPNH main session and the
+Designer for any workflow you create.
+{launch_guidance}
 
 A workflow is a finite agent graph, not an ordered stage list. Declare
 nodes with complete responsibilities and typed symbolic text-product ports,
@@ -193,10 +250,7 @@ join input. If feedback arcs exist, set max_rework_cycles to a positive integer
 below 12; otherwise set it to 0. A node that can request feedback must have
 separate dependency outputs for complete and feedback outputs for rework.
 
-Return exactly one JSON object, without Markdown, using one of these shapes:
-{{"reply":"text","task":null}}
-{{"reply":"text","task":{{"kind":"single_agent","prompt":"task",\
-"instruction":"agent responsibility"}}}}
+{decision_shapes}
 {{"reply":"text","task":{{"kind":"workflow","prompt":"task",\
 "graph":{{"nodes":[{{"node_id":"design","instruction":"...",\
 "input_ports":[{{"port_id":"request","artifact_id":"task"}}],\
@@ -215,7 +269,7 @@ Return exactly one JSON object, without Markdown, using one of these shapes:
 
 Conversation so far:
 {transcript or '(new session)'}
-
+{guidance}
 user: {user_text}
 """
 
@@ -340,6 +394,7 @@ class MainSession:
             self._main_thread.create_thread(
                 idempotency_key="main-session-thread")
         self._launched_children: dict[int, TaskHandle | None] = {}
+        self._last_independent_history_unavailable: tuple[str, ...] = ()
         self.task_control = task_control or TaskControl(
             self._main_thread.child_path_root / "tasks")
         self._refresh_from_authority()
@@ -362,7 +417,7 @@ class MainSession:
 
     @classmethod
     def _persisted_execution_profile(
-            cls, root: Path,
+            cls, root: Path, *, allow_legacy_fallback: bool = True,
     ) -> dict[str, Any] | None:
         root = root.resolve()
         profile_path = root / cls.PROFILE_FILE
@@ -429,6 +484,10 @@ class MainSession:
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError(
                     "invalid execution profile projection") from exc
+        # Directory navigation must not read a legacy transcript in order to
+        # discover whether a separate execution descriptor exists.
+        if not allow_legacy_fallback:
+            return None
         try:
             document = json.loads(
                 (root / cls.STATE_FILE).read_text(encoding="utf-8"))
@@ -525,12 +584,15 @@ class MainSession:
     def _turn_input(
             value: object,
     ) -> tuple[str, str | None]:
+        if isinstance(value, Mapping) and "schema_version" in value:
+            checked_guidance(value)
+            return value["text"], None
         if (not isinstance(value, Mapping)
                 or not {"text", "required_task_kind"}.issubset(value)
                 or set(value) - {"text", "required_task_kind", "native_plugins",
                                  "agent_task_settings"}
                 or not isinstance(value["text"], str)
-                or value["required_task_kind"] not in {None, "workflow"}):
+                or value["required_task_kind"] not in {None, "workflow", "workflow_plan"}):
             raise RuntimeError(
                 "main-thread Registry contains an invalid user input")
         return value["text"], value["required_task_kind"]
@@ -699,8 +761,29 @@ class MainSession:
             output: object, *, required_task_kind: str | None,
     ) -> MainDecision:
         try:
-            return parse_main_decision(
-                output, required_task_kind=required_task_kind)
+            if required_task_kind != "workflow_plan":
+                return parse_main_decision(
+                    output, required_task_kind=required_task_kind)
+            # The Designer still returns the original exact workflow shape.
+            # Convert it before the canonical three-key answer is committed;
+            # every retry/recovery path calls this same transformation.
+            decision = parse_main_decision(output, required_task_kind="workflow")
+            from .workflow_plan import plan_document
+            from .basic_terminal import terminal_text
+            proposal = plan_document(decision.task.workflow_graph)
+            proposal["designer_reply"] = decision.reply
+            proposal["designer_brief"] = decision.task.prompt
+            proposal["proposal_scope"] = (
+                "Structure-only Main Designer proposal; this turn does not launch "
+                "its independent workflow child. Copy the graph object to an explicit "
+                "FILE, review it, and separately choose the final prompt for /workflow-file.")
+            reply = json.dumps(proposal, ensure_ascii=False, sort_keys=True,
+                               indent=2, allow_nan=False)
+            # Retain Unicode while making exceptional surrogate/control
+            # characters valid escaped JSON and safe when recovered/displayed.
+            reply = terminal_text(reply.encode("utf-8", "backslashreplace").decode("utf-8"),
+                                  multiline=True)
+            return MainDecision(reply, None, protocol_valid=True)
         except (TypeError, ValueError, json.JSONDecodeError):
             return MainDecision(
                 "" if output is None else str(output), None,
@@ -736,11 +819,15 @@ class MainSession:
 
     def active_turn_snapshot(self) -> MainTurnSnapshot | None:
         """Return the active turn reconstructed from Registry authority only."""
+        snapshot, _observed = self._active_turn_status_observation()
+        return snapshot
 
+    def _active_turn_status_observation(self):
+        """Reuse this original active read chain for the explicit Basic view."""
         self._refresh_from_authority()
         active = self._active_turn()
         if active is None:
-            return None
+            return None, None
         turn_ref, turn = active
         observed = self._main_thread.observe_turn_execution(turn_ref=turn_ref)
         user_text, required_task_kind = self._turn_input(turn["user_input"])
@@ -768,7 +855,19 @@ class MainSession:
             attempt_path=attempt_path,
             registered_output=observed.get("output"),
             registry_observation=observation,
-        )
+        ), observed
+
+    def _basic_status_details(self) -> dict:
+        """Current Basic Owner only; no additional source or task operation."""
+        _snapshot, observed = self._active_turn_status_observation()
+        try:
+            cwd = Path.cwd()
+        except OSError:
+            cwd = None
+        return main_status_projection(
+            root=self.root, cwd=cwd, profile=self._basic_status_profile,
+            parent=self._authority_projection, committed_messages=len(self.history),
+            active=observed)
 
     def reconcile_active_turn(self) -> MainTurnReconciliation:
         """Commit an observed child terminal state, or report it still active.
@@ -808,6 +907,38 @@ class MainSession:
             raise ValueError(
                 "request differs from the active main-session turn")
 
+    def context_receipt(self, ordinal: int | None = None) -> dict:
+        """Owner-local active/latest or numbered committed turn, never source text."""
+        self._assert_owner_lease()
+        # This live owner updates its projection after every transition.
+        # Reuse the latest cut, do not recover the entire thread again.
+        projection = self._authority_projection
+        if ordinal is not None and (type(ordinal) is not int or ordinal < 1):
+            raise ValueError("expected a positive committed turn number")
+        if ordinal is None:
+            ref = projection["active_turn_ref"] or projection["latest_turn_ref"]
+            if ref is None:
+                return {"state": "no_turn"}
+            turn = self._turn_document(self._version_ref(ref))
+            state = turn["state"]
+        else:
+            turn = next((item for item in projection["committed_history"]
+                         if item["ordinal"] == ordinal), None)
+            if turn is None:
+                raise ValueError("committed turn not found")
+            ref, state = turn["turn_ref"], "committed"
+        value = turn["user_input"]
+        self._turn_input(value)
+        result = {"ordinal": turn["ordinal"], "turn_ref": ref, "state": state,
+                  "sources": []}
+        if "guidance" in value:
+            for item in value["guidance"]["sources"]:
+                row = {k: v for k, v in item.items() if k != "text"}
+                if "text" in item:
+                    row.update(status="captured", utf8_bytes=len(item["text"].encode("utf-8")))
+                result["sources"].append(row)
+        return result
+
     def _task_spec(
             self, turn: Mapping[str, Any], *, user_text: str,
             required_task_kind: str | None,
@@ -837,6 +968,10 @@ class MainSession:
                 "registered main-turn attempt escapes its parent Registry"
             ) from exc
         plugin_settings, operations = self._plugin_settings(turn)
+        guidance = ""
+        value = turn["user_input"]
+        if "schema_version" in value:
+            guidance = guidance_block(value)
         from cpn.llm_adapters import load_llm_execution_selection
         runtime = load_llm_execution_selection(
             self.execution_config_path).runtime_policy
@@ -846,7 +981,7 @@ class MainSession:
             prompt=_main_prompt(
                 tuple(self.history), user_text,
                 required_task_kind=required_task_kind,
-                native_operations=operations,
+                native_operations=operations, guidance=guidance,
                 history_message_limit=runtime.main_history_message_limit),
             stages=(AgentStage(
                 "main",
@@ -889,12 +1024,18 @@ class MainSession:
         os.replace(temporary, self.state_path)
 
     def _persist_profile(self) -> None:
+        self._basic_status_profile = None
         document = self._execution_profile_document()
         temporary = self.root / (self.PROFILE_FILE + ".tmp-" + uuid4().hex)
         temporary.write_text(
             json.dumps(document, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")
         os.replace(temporary, self.root / self.PROFILE_FILE)
+        try:
+            self._basic_status_profile = selected_profile_status(document)
+        except Exception:
+            # Optional display must not change a successful original write.
+            self._basic_status_profile = None
 
     def set_execution_config(self, path: Path) -> None:
         self._assert_owner_lease()
@@ -920,20 +1061,61 @@ class MainSession:
         self._persist_profile()
         self._persist_state()
 
+    def _launch_direct_user_task(self, prompt: str) -> TaskHandle:
+        """Explicit human Basic host entry; never infer from a Worker document."""
+        return self.launch(
+            prompt, (AgentStage(
+                "worker", "Complete the requested task and return its result."),),
+            independent_history_observation=True, _direct_user_entry=True)
+
     def launch(
             self, prompt: str, stages: tuple[AgentStage, ...] = (), *,
             workflow_graph: AgentWorkflowGraph | None = None,
             independent_profile=None,
+            selected_text_inputs: tuple[SelectedLocalTextInput, ...] = (),
+            selected_reuse_ingress=None,
+            independent_history_observation: bool = False,
+            _direct_user_entry: bool = False,
     ) -> TaskHandle:
         self._assert_owner_lease()
+        if type(_direct_user_entry) is not bool:
+            raise ValueError("explicit human entry requires bool")
+        if _direct_user_entry and (
+                independent_history_observation is not True
+                or independent_profile is not None or selected_text_inputs
+                or selected_reuse_ingress is not None or workflow_graph is not None
+                or stages != (AgentStage(
+                    "worker", "Complete the requested task and return its result."),)):
+            raise ValueError("direct user entry requires one ordinary independent Worker")
+        self._last_independent_history_unavailable = ()
+        if type(independent_history_observation) is not bool:
+            raise ValueError("explicit independent history observation requires bool")
+        if independent_history_observation and (
+                independent_profile is not None or selected_text_inputs
+                or selected_reuse_ingress is not None or workflow_graph is not None
+                or type(stages) is not tuple or len(stages) != 1
+                or not isinstance(stages[0], AgentStage)):
+            raise ValueError("explicit independent history observation requires one fresh ordinary Worker")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("independent task prompt must be nonempty text")
+        if selected_text_inputs and independent_profile is not None:
+            raise ValueError("explicit local text cannot share an independent profile")
         if independent_profile is not None:
             from .independent_agent_profile import IndependentAgentProfile
             if not isinstance(independent_profile, IndependentAgentProfile) or stages or workflow_graph is not None:
                 raise ValueError("one independent profile cannot share a workflow or explicit stages")
             stages = (independent_profile.stage,)
-        self.activate_for_execution()
+        if selected_reuse_ingress is not None:
+            from .workflow_reuse_ingress import ReuseIngressSelection
+            if (type(selected_reuse_ingress) is not ReuseIngressSelection
+                    or independent_profile is not None or stages or selected_text_inputs):
+                raise ValueError("selected reuse requires an explicit ordinary graph")
+            selected_reuse_ingress.validate_graph(workflow_graph)
+        unavailable = ()
+        if independent_history_observation:
+            unavailable = self._activate_for_independent_launch()
+        else:
+            self.activate_for_execution()
         run_dir = self._main_thread.child_path_root / "tasks" / "runs" / (
             "child-" + uuid4().hex[:12])
         from cpn.llm_adapters import load_llm_execution_selection
@@ -950,15 +1132,24 @@ class MainSession:
             prompt=prompt,
             stages=stages,
             selected_skill_text=None if independent_profile is None else independent_profile.skill_text,
+            selected_text_inputs=selected_text_inputs,
             execution_config_path=self.execution_config_path,
             workflow_graph=workflow_graph,
+            **({"selected_reuse_ingress": selected_reuse_ingress}
+               if selected_reuse_ingress is not None else {}),
             max_attempts_per_stage=runtime.max_turns_per_node,
             max_parallel_nodes=runtime.max_parallel_nodes,
             owner_statement="RPNH main-session authorized child task",
-        ))
+        ), **({"_direct_user_entry": True} if _direct_user_entry else {}))
         self._index_child_registry(
             handle, run_dir=run_dir, origin_main_turn_ref=None)
+        self._last_independent_history_unavailable = unavailable
         return handle
+
+    @property
+    def last_independent_history_unavailable(self) -> tuple[str, ...]:
+        """One successful explicit launch's local historical observations."""
+        return self._last_independent_history_unavailable
 
     def _relative_child_registry_path(self, run_dir: Path) -> str:
         try:
@@ -1012,6 +1203,7 @@ class MainSession:
 
     def _launch_decision_task(
             self, task: MainTaskDecision | None, *, ordinal: int,
+            launch_identities: tuple[TaskHandle, ...] | None = None,
     ) -> TaskHandle | None:
         if ordinal in self._launched_children:
             handle = self._launched_children[ordinal]
@@ -1031,9 +1223,15 @@ class MainSession:
             self._main_thread.child_path_root / "tasks" / "runs"
             / f"main-turn-{ordinal:04d}-child").resolve()
         matches: list[TaskHandle] = []
-        for status in self.task_control.list():
-            if Path(status["run_dir"]).resolve() == run_dir:
-                matches.append(self.task_control.get(status["task_id"]))
+        if launch_identities is None:
+            for status in self.task_control.list():
+                if Path(status["run_dir"]).resolve() == run_dir:
+                    matches.append(self.task_control.get(status["task_id"]))
+        else:
+            matches.extend(handle for handle in launch_identities
+                           if handle.run_dir.resolve() == run_dir)
+            if not matches:
+                raise RuntimeError("committed child launch identity not established")
         if len(matches) > 1:
             raise RuntimeError(
                 "multiple child launches match one committed main turn")
@@ -1138,6 +1336,102 @@ class MainSession:
         recovered = self.reconcile_committed_launches()
         self.reconcile_child_registry_links()
         return recovered
+
+    def _activate_for_independent_launch(self) -> tuple[str, ...]:
+        """One explicitly independent fresh ordinary task's activation.
+
+        Preserve the original shared controller/parent authority and all
+        committed launch obligations.  The sole local exception is an
+        actual unavailable current observation of an already attached,
+        earlier independent child, not an admission or result.
+        """
+        self._assert_owner_lease()
+        inventory = inspect_task_inventory(self.task_control.root)
+        self.task_control._recover_pending_launches(inventory=inventory)
+        projection = self._refresh_from_authority()
+        handles = self.task_control._independent_launch_identity_handles(inventory)
+        by_id = {handle.task_id: handle for handle in handles}
+        links = projection["child_registry_links"]
+        # A missing current durable launch identity is not independent
+        # historical unreadability.  In particular never relaunch a
+        # committed child whose original parent link already exists.
+        for link in links:
+            if link["task_control_id"] not in by_id:
+                raise RuntimeError("registered child launch identity unavailable")
+        if projection["active_turn_ref"] is not None:
+            self.reconcile_committed_launches()
+            self.reconcile_child_registry_links()
+            return ()
+
+        decisions = []
+        origins: dict[Path, tuple[VersionRef, str]] = {}
+        unfulfilled = False
+        for item in projection["committed_history"]:
+            ordinal = int(item["ordinal"])
+            decision = self._decision_from_document(item["answer"])
+            decisions.append((ordinal, decision.task))
+            if decision.task is None:
+                if self._launched_children.get(ordinal) is not None:
+                    raise RuntimeError("cached child differs from committed no-child decision")
+                continue
+            run_dir = (
+                self._main_thread.child_path_root / "tasks" / "runs"
+                / f"main-turn-{ordinal:04d}-child").resolve()
+            origin_ref = self._version_ref(item["turn_ref"])
+            origins[run_dir] = (origin_ref, decision.task.kind)
+            matches = [handle for handle in handles
+                       if handle.run_dir.resolve() == run_dir]
+            prior_links = [link for link in links
+                           if link.get("origin_main_turn_ref") == item["turn_ref"]]
+            if len(matches) > 1 or len(prior_links) > 1:
+                raise RuntimeError("multiple child launches match one committed main turn")
+            if not matches:
+                if prior_links or self._launched_children.get(ordinal) is not None:
+                    raise RuntimeError("committed child launch identity unavailable")
+                # A genuinely unfulfilled prior committed decision is
+                # still a current obligation.  Use the whole original
+                # recovery instead of applying the independent exception.
+                unfulfilled = True
+                continue
+            handle = matches[0]
+            if (handle.kind != decision.task.kind
+                    or (prior_links and prior_links[0]["task_control_id"] != handle.task_id)):
+                raise RuntimeError("recovered child task identity differs from main decision")
+            if ordinal in self._launched_children:
+                cached = self._launched_children[ordinal]
+                if (cached is None or
+                        (cached.task_id, cached.kind, cached.run_dir) != (
+                            handle.task_id, handle.kind, handle.run_dir)):
+                    raise RuntimeError("cached committed child launch identity differs")
+        if unfulfilled:
+            self.reconcile_committed_launches()
+            self.reconcile_child_registry_links()
+            return ()
+
+        for ordinal, task in decisions:
+            self._launch_decision_task(
+                task, ordinal=ordinal, launch_identities=handles)
+        projection = self._refresh_from_authority()
+        for link in projection["child_registry_links"]:
+            if link["task_control_id"] not in by_id:
+                raise RuntimeError("registered child launch identity unavailable")
+        admitted_direct_identities = {}
+        for handle in handles:
+            run_dir = handle.run_dir.resolve()
+            origin = origins.get(run_dir)
+            if origin is not None and handle.kind != origin[1]:
+                raise RuntimeError(
+                    "child task kind differs from its committed main decision")
+            self._index_child_registry(
+                handle, run_dir=run_dir,
+                origin_main_turn_ref=None if origin is None else origin[0])
+            if origin is None and handle.kind == "single_agent":
+                admitted_direct_identities[handle.task_id] = (
+                    handle.kind, self._relative_child_registry_path(run_dir))
+        _links, unavailable = self._main_thread._reconcile_independent_child_registry_links(
+            admitted_direct_identities)
+        self._refresh_from_authority()
+        return unavailable
 
     def _registered_decision_child(
             self, task: MainTaskDecision | None, *, ordinal: int,
@@ -1273,6 +1567,7 @@ class MainSession:
             self, user_text: str, *,
             required_task_kind: str | None = None,
             idempotency_key: str | None = None,
+            context_plan: ContextPlan | None = None,
     ) -> AgentTaskSpec:
         """Admit and prepare one turn through the existing Registry authority.
 
@@ -1285,7 +1580,7 @@ class MainSession:
         self._assert_owner_lease()
         if not isinstance(user_text, str) or not user_text.strip():
             raise ValueError("main-session input must be nonempty text")
-        if required_task_kind not in {None, "workflow"}:
+        if required_task_kind not in {None, "workflow", "workflow_plan"}:
             raise ValueError("required main task kind is invalid")
         if idempotency_key is not None and (
                 not isinstance(idempotency_key, str) or not idempotency_key):
@@ -1293,6 +1588,9 @@ class MainSession:
         self._refresh_from_authority()
         active = self._active_turn()
         if active is not None:
+            if context_plan is not None:
+                raise ValueError("a context plan requires a fresh main turn; "
+                                 "continue the registered turn without a plan")
             snapshot = self.active_turn_snapshot()
             if snapshot is None:
                 raise RuntimeError(
@@ -1354,6 +1652,12 @@ class MainSession:
             "text": user_text,
             "required_task_kind": required_task_kind,
         }
+        if context_plan is not None:
+            if type(context_plan) is not ContextPlan or required_task_kind is not None:
+                raise ValueError("expected a ContextPlan for an ordinary main turn")
+            guidance = context_plan._capture()
+            if guidance is not None:
+                user_input.update(schema_version=GUIDED, guidance=guidance)
         # Validate the existing task contract before publishing an active turn.
         # The same detached input and exact prospective path are then admitted
         # below; no execution may begin before the Registry attachment succeeds.
@@ -1492,7 +1796,7 @@ class MainSession:
                 "RPNH main turn ended without terminal Registry evidence "
                 f"(stop_reason={result.get('stop_reason')!r}); the child "
                 "Registry was retained and the main thread is ready for "
-                "another turn")
+                "another turn" + _selected_adapter_primary_suffix(result))
         return self.complete_turn(
             snapshot.user_text,
             result.get("output"),
@@ -1571,10 +1875,22 @@ class MainSession:
     def turn(
             self, user_text: str, *,
             required_task_kind: str | None = None,
+            idempotency_key: str | None = None,
+            context_plan: ContextPlan | None = None,
     ) -> tuple[MainDecision, TaskHandle | None]:
         self._assert_owner_lease()
-        spec = self.prepare_turn(
-            user_text, required_task_kind=required_task_kind)
+        # Existing callers and subclass prepare_turn signatures stay unchanged.
+        if context_plan is not None:
+            spec = self.prepare_turn(
+                user_text, required_task_kind=required_task_kind,
+                idempotency_key=idempotency_key, context_plan=context_plan)
+        elif idempotency_key is None:
+            spec = self.prepare_turn(
+                user_text, required_task_kind=required_task_kind)
+        else:
+            spec = self.prepare_turn(
+                user_text, required_task_kind=required_task_kind,
+                idempotency_key=idempotency_key)
         if (self._managed_account_resolver_factory is None
                 or not spec.managed_bindings):
             result = run_agent_task(spec)
@@ -1590,7 +1906,7 @@ class MainSession:
                 "RPNH main turn ended without terminal Registry evidence "
                 f"(stop_reason={result.get('stop_reason')!r}); the child "
                 "Registry was retained and the main thread is ready for "
-                "another turn")
+                "another turn" + _selected_adapter_primary_suffix(result))
         return self.complete_turn(
             user_text, result.get("output"),
             required_task_kind=required_task_kind)

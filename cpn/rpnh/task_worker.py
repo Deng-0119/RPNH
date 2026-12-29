@@ -6,9 +6,9 @@ from pathlib import Path
 import sys
 
 from .agent_tasks import (
-    AgentTaskSpec, reopen_agent_task, resume_agent_task, run_agent_task,
+    AgentTaskSpec, _execute_agent_task, reopen_agent_task, resume_agent_task, run_agent_task,
 )
-from .task_control import claim_task_worker_launch
+from .task_control import _claim_task_worker_launch
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,19 +57,26 @@ def _main(argv: list[str] | None = None) -> int:
         document = json.loads(path.read_text(encoding="utf-8"))
         spec = AgentTaskSpec.from_worker_document(
             document, document_root=path.resolve().parent)
-        launch_claim = claim_task_worker_launch(
+        claim = _claim_task_worker_launch(
             path, spec, resume=resume,
             checkpoint_version_id=checkpoint_version_id,
             reopen_command_id=reopen_command_id,
             reopen_reason=reopen_reason,
-            inherited_lock_fd=launch_lock_fd)
-        if launch_claim is None:
+            inherited_lock_fd=launch_lock_fd,
+            _consume_selected_route_peers=True, _consume_direct_user_entry=True)
+        if claim is None:
             return 3
+        launch_claim, selected_route_peers, direct_user_entry = claim
+        # Keep the real original lease alive for the duration of this worker.
         result = (
             reopen_agent_task(
                 spec, checkpoint_version_id=checkpoint_version_id,
                 command_id=reopen_command_id, reason=reopen_reason)
             if reopen_command_id is not None else
+            _execute_agent_task(spec, resume=resume,
+                _selected_route_peer_resume=selected_route_peers,
+                _claimed_direct_user_entry=direct_user_entry)
+            if selected_route_peers or direct_user_entry else
             resume_agent_task(spec) if resume else run_agent_task(spec))
     except (OSError, UnicodeError, ValueError, TypeError, RuntimeError) as exc:
         print(json.dumps({

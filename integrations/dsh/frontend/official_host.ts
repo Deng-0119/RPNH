@@ -40,6 +40,8 @@ export async function startDshFrontend(rpc: RpcPort, options: { port?: number; c
       view = await installOfficialBff(ctx, rpc, cwd)
       ctx.on('webserver/index-inject', table => {
         table.push({ kind: 'global', name: '__RPNH_BOUND_SESSION__', value: view!.id }, ...brandingRows())
+        if (view!.initial.selectedTextAgent === true)
+          table.push({ kind:'global',name:'__RPNH_SELECTED_TEXT_AGENT__',value:true })
       })
       await ctx.plugin(WebApp, { openBrowser: false, printUrl: false, surfaceContext: false })
     })

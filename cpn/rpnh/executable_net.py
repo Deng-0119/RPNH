@@ -41,6 +41,13 @@ def _data(value):
         return [_data(v) for v in value]
     if value is not None and type(value) not in (str, int, float, bool):
         raise DeclarationError("Inventory must contain only JSON primitives")
+    # Exact immutable built-ins with a lossless standard scalar round-trip.
+    # Preserve legacy conversion (including normalization/errors) elsewhere.
+    kind = type(value)
+    if (value is None or kind is bool
+            or (kind is str and value.isascii())
+            or (kind is int and value.bit_length() <= 64)):
+        return value
     try:
         return json.loads(json.dumps(value, allow_nan=False))
     except (TypeError, ValueError) as exc:

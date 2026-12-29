@@ -74,8 +74,16 @@ def resolve_body_availability(store, db, task_id, resource_ref, *, source_cut=No
     mapping prove that relationship.  Other copies and derived versions are
     not implicitly included.  Original caller visibility is still required.
     """
+    from .registry._event_store.material_availability import source_governs_materials_at
+    return _resolve_body_availability(store, db, task_id, resource_ref,
+        source_cut=source_cut,
+        source_governed=lambda: source_governs_materials_at(store, db, task_id))
+
+
+def _resolve_body_availability(store, db, task_id, resource_ref, *, source_cut, source_governed):
+    """Internal shared proof seam; exact availability and FILE proof stay per target."""
     from .registry._event_store.material_availability import (
-        resolve_availability, source_governs_materials_at, _publication_state,
+        resolve_availability, _publication_state,
     )
     exact = _ref(resource_ref)
     try:
@@ -91,7 +99,7 @@ def resolve_body_availability(store, db, task_id, resource_ref, *, source_cut=No
     if direct["availability"] != "available":
         return result
     try:
-        if not source_governs_materials_at(store, db, task_id):
+        if not source_governed():
             return result
         # A new own-firing product is not a canonical old carrier.  The
         # original resource kernel remains responsible for firing visibility.

@@ -1928,7 +1928,23 @@ def validate_lifecycle(db: sqlite3.Connection,
         else:
             continue
         prior = current(family, pending.aggregate_id, prefix)
-        if pending.event_type not in allowed.get(prior, set()):
+        permitted = pending.event_type in allowed.get(prior, set())
+        if (not permitted and family == "provider"
+                and prior == "provider_attempt_submission_observed/v1"
+                and pending.event_type == "provider_attempt_owner_interrupted/v1"
+                and pending.payload.get("submission_state") == "response_complete"):
+            # Do not make observed -> interrupted an unconditional transition,
+            # or allow a raw observation proposed in the same transaction.
+            # The provider validator also proves its exact normal-turn raw
+            # and new writer in this same existing transaction.
+            durable = db.execute(
+                "SELECT event_type FROM events WHERE aggregate_id=? "
+                "AND event_type LIKE 'provider_attempt_%' "
+                "ORDER BY ordinal DESC LIMIT 1",
+                (pending.aggregate_id,)).fetchone()
+            permitted = (durable is not None
+                         and durable[0] == "provider_attempt_submission_observed/v1")
+        if not permitted:
             raise RegistryConflict(
                 f"invalid {family} lifecycle {prior!r} -> {pending.event_type!r} "
                 f"for {pending.aggregate_id}")

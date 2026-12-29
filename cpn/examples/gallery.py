@@ -1,7 +1,6 @@
 """Read and copy installed reusable examples without importing example code."""
 from __future__ import annotations
 
-import hashlib
 import importlib.resources
 import json
 from pathlib import Path, PurePosixPath
@@ -69,9 +68,9 @@ def _readme(example: dict[str, Any], *, chinese: bool) -> str:
         "每次运行使用未存在的 run 目录。导出拒绝已存在的目标目录，绝不覆盖用户修改；升级时请导出到新目录后自行比较。"
         if chinese else
         "Use an absent run directory for every new run. Export refuses an existing destination and never overwrites your edits; export upgrades to a new directory and compare them yourself."), "", (
-        "manifest.json 列出完整复制闭包和原始文件 SHA-256；这些哈希只标识导出时的原始内容，不阻止修改。LICENSE 保留原许可。"
+        "manifest.json 使用 rpnh/reusable_example_export/v2，列出完整复制闭包和文件路径，不记录内容指纹，也不证明文件未被修改。读取旧 v1 内容指纹字段的脚本需改为按 v2 路径清单处理。已有导出不受影响。LICENSE 保留原许可。"
         if chinese else
-        "manifest.json records the complete copied closure and original file SHA-256 hashes. These identify original exported contents and do not prevent edits. LICENSE preserves the source license."), "",
+        "manifest.json uses rpnh/reusable_example_export/v2 and lists the complete copied closure and file paths. It records no content fingerprints and does not prove that files are unchanged. Scripts reading v1 fingerprint fields must handle the v2 path inventory instead; existing exports are unchanged. LICENSE preserves the source license."), "",
         f"[{('上游源码' if chinese else 'Upstream source')}]({example['source_url']})", ""])
     return "\n".join(lines)
 
@@ -96,18 +95,21 @@ def export_files(example_id: str) -> tuple[dict[str, Any], dict[str, bytes]]:
         for guide in (example["guide"], example["guide"].replace("README.md", "README_ZH.md")):
             if guide not in copied:
                 raise ValueError(f"installed example guide is missing: {guide}")
+    # A declared directory may exist even if one of its editable files is missing.
+    for member in example["modify"]:
+        if member not in copied:
+            raise ValueError(f"installed example modification file is missing: {member}")
     copied["README.md"] = _readme(example, chinese=False).encode("utf-8")
     copied["README_ZH.md"] = _readme(example, chinese=True).encode("utf-8")
     manifest = {
-        "schema_version": "rpnh/reusable_example_export/v1",
+        "schema_version": "rpnh/reusable_example_export/v2",
         "example_id": example_id,
         "source_url": example["source_url"],
         "execution_boundary": example["execution_boundary"],
         "prerequisites": example["prerequisites"],
         "dependency_closure": example["paths"],
         "modify": example["modify"],
-        "files": [{"path": name, "sha256": hashlib.sha256(data).hexdigest()}
-                  for name, data in sorted(copied.items())],
+        "files": [{"path": name} for name in sorted(copied)],
     }
     copied["manifest.json"] = (json.dumps(
         manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")

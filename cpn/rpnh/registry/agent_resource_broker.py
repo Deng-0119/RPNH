@@ -581,15 +581,9 @@ def prepare_agent_resource_request(
     ), default=-1)
     own_entry = _queue_entry(
         request, request_ref, queue_entry_ref, ordinal)
-    stable_queue = [
-        dict(entry)
-        for value in waiters
-        for entry in value.get("stable_queue", ())
-        if entry.get("request_ref") == value.get("request_ref")
-    ]
-    stable_queue.append(own_entry)
-    stable_queue.sort(key=lambda value: (
-        int(value["ordinal"]), str(value["request_ref"]["version_id"])))
+    # A waiting lifecycle owns its own entry. The live ordering is obtained
+    # from the other current immutable heads, never copied into this firing's
+    # authoritative provisional payload.
 
     contended = bool(waiters)
     if not contended:
@@ -606,7 +600,7 @@ def prepare_agent_resource_request(
         queue_entry_ref=queue_entry_ref,
         heartbeat_ref=heartbeat_ref,
         observed_at_utc=observed,
-        stable_queue=stable_queue if contended else [],
+        stable_queue=[own_entry] if contended else [],
     )
     if contended:
         lifecycle = _stage_lifecycle(
@@ -728,21 +722,15 @@ def promote_waiting_agent_resource(
     heartbeat_ref = _subref(
         waiting.lifecycle_ref.entity_id, "heartbeat",
         predecessor=waiting.lifecycle_ref)
-    remaining = [
-        entry for value in waiters
-        if value.get("lifecycle_ref") != _ref_payload(waiting.lifecycle_ref)
-        for entry in value.get("stable_queue", ())
-        if entry.get("request_ref") == value.get("request_ref")
-    ]
-    remaining.sort(key=lambda value: (
-        int(value["ordinal"]), str(value["request_ref"]["version_id"])))
+    # A granted successor has left the waiting queue. Its predecessor's
+    # own entry stays in history and other waiters keep their own heads.
     prior.update({
         "lifecycle_ref": _ref_payload(lifecycle_ref),
         "heartbeat_ref": _ref_payload(heartbeat_ref),
         "grant_ref": _ref_payload(grant_ref),
         "lease_ref": _ref_payload(lease_ref),
         "state": "granted",
-        "stable_queue": remaining,
+        "stable_queue": [],
         "heartbeat_at_utc": observed,
         "wake_reason": wake_reason,
         "resource_wait_ended_at_utc": observed,
@@ -770,6 +758,7 @@ def promote_one_waiting_agent_resource(
         candidates: tuple[AgentResourceWaitCandidate, ...], *,
         idempotency_key: str,
         observed_at_utc: str | None = None,
+        wake_reason: Literal["firing_settled", "lock_compatible"] = "firing_settled",
 ) -> AgentLoopResourceGrantAuthority | None:
     """Promote at most one retained wait from current durable queue facts.
 
@@ -786,7 +775,8 @@ def promote_one_waiting_agent_resource(
             or len({item.operation_execution_lease_ref for item in candidates})
             != len(candidates)
             or not isinstance(idempotency_key, str)
-            or not idempotency_key):
+            or not idempotency_key
+            or wake_reason not in ("firing_settled", "lock_compatible")):
         raise TypeError(
             "resource wait promotion requires exact retained candidates")
     if not candidates:
@@ -858,7 +848,7 @@ def promote_one_waiting_agent_resource(
                 f"{lifecycle.lifecycle_ref.entity_id}:"
                 f"{lifecycle.lifecycle_ref.version_id}"),
             observed_at_utc=observed_at_utc,
-            wake_reason="firing_settled",
+            wake_reason=wake_reason,
         )
     return None
 

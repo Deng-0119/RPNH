@@ -770,7 +770,15 @@ class MainThreadRegistry:
             self, *, task_control_id: str, idempotency_key: str,
     ) -> ChildRegistryLink:
         """Attach exact child task/run refs once its Registry is readable."""
+        link, _unavailable = self._attach_selected_child_registry_link(
+            task_control_id=task_control_id, idempotency_key=idempotency_key)
+        return link
 
+    def _attach_selected_child_registry_link(
+            self, *, task_control_id: str, idempotency_key: str,
+            admitted_independent_identity: tuple[str, str] | None = None,
+    ) -> tuple[ChildRegistryLink, bool]:
+        """Original attachment, with one scoped earlier-independent observation."""
         thread_ref, _thread = self._current_thread()
         matches = [
             lineage for lineage in self._child_registry_link_lineages(
@@ -786,10 +794,19 @@ class MainThreadRegistry:
         identity = self._inspect_linked_child_identity(relative_path)
         if identity is None:
             if current["state"] == "registry_attached":
+                if (admitted_independent_identity is not None
+                        and current.get("origin_main_turn_ref") is None
+                        and (current["task_kind"], relative_path)
+                        == admitted_independent_identity):
+                    # The original read actually returned None.  Preserve the
+                    # parent's exact historical attachment, do not represent
+                    # it as a current child Registry observation.
+                    return ChildRegistryLink(
+                        current_ref, relative_path, registry_path), True
                 raise MainThreadAuthorityError(
                     "attached child Registry is no longer readable")
             return ChildRegistryLink(
-                current_ref, relative_path, registry_path)
+                current_ref, relative_path, registry_path), False
         task_ref, run_ref = identity
         if current["state"] == "registry_attached":
             if (current["child_task_ref"] != _ref_payload(task_ref)
@@ -797,7 +814,7 @@ class MainThreadRegistry:
                 raise MainThreadAuthorityError(
                     "attached child Registry changed identity")
             return ChildRegistryLink(
-                current_ref, relative_path, registry_path)
+                current_ref, relative_path, registry_path), False
         attached_ref = VersionRef(
             "main_child_registry_link/v1", current_ref.entity_id,
             _stable_id(
@@ -820,7 +837,7 @@ class MainThreadRegistry:
             self._prewrite(transaction, attached_ref, attached)
             transaction.commit()
         return ChildRegistryLink(
-            attached_ref, relative_path, registry_path)
+            attached_ref, relative_path, registry_path), False
 
     def reconcile_child_registry_links(self) -> tuple[dict[str, Any], ...]:
         """Attach every currently readable independent child Registry."""
@@ -838,6 +855,38 @@ class MainThreadRegistry:
             )
         lineages = self._child_registry_link_lineages(thread_ref.entity_id)
         return tuple(dict(lineage[-1][1]) for lineage in lineages)
+
+    def _reconcile_independent_child_registry_links(
+            self, admitted_direct_identities: Mapping[str, tuple[str, str]],
+    ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
+        """Observe old links while activating one explicit independent launch.
+
+        The caller has already admitted the real current controller inventory
+        and reconciled its exact launch identities with this parent.  Only
+        unreadability of an already attached direct child is local here;
+        all real readable identity conflicts, malformed source, pending
+        attachment and parent errors retain the original strict disposition.
+        No historical link is modified on an unavailable current observation.
+        """
+        thread_ref, _thread = self._current_thread()
+        task_ids = [
+            str(lineage[-1][1]["task_control_id"])
+            for lineage in self._child_registry_link_lineages(
+                thread_ref.entity_id)
+        ]
+        unavailable = []
+        for task_id in task_ids:
+            _link, locally_unavailable = self._attach_selected_child_registry_link(
+                task_control_id=task_id,
+                idempotency_key=f"child-registry:{task_id}:attach",
+                admitted_independent_identity=admitted_direct_identities.get(task_id))
+            if locally_unavailable:
+                unavailable.append(task_id)
+        lineages = self._child_registry_link_lineages(thread_ref.entity_id)
+        return (
+            tuple(dict(lineage[-1][1]) for lineage in lineages),
+            tuple(unavailable),
+        )
 
     def _inspect_child_registry(
             self, *, turn_ref: VersionRef, turn: Mapping[str, Any],
@@ -1396,6 +1445,54 @@ class MainThreadRegistry:
                 dict(lineage[-1][1]) for lineage in child_link_lineages
             ],
         }
+
+    def observe_registered_header(self) -> dict[str, Any]:
+        """One current read-only registered-header window, not a history cut.
+
+        Do not hydrate main turns or child links, and do not claim their
+        integrity or a live process state. An advanced Registry leaves an
+        earlier captured header, never a claim about the new head.
+        """
+        if not self.core.read_only:
+            raise TypeError("registered header observation requires a read-only Core")
+        store = self.core.event_store
+        epoch = store.writer_epoch
+        _first, boundary = store.first_and_last_events()
+        if boundary is None:
+            raise MainThreadAuthorityError("main-thread authority is missing")
+        if (boundary.task_id != self.core.task_id
+                or boundary.branch_id != self.core.branch_id
+                or store.get_meta("task_id") != str(self.core.task_id)
+                or store.get_meta("branch_id") != self.core.branch_id):
+            raise MainThreadAuthorityError("header observation belongs to another Registry")
+        view = store.canonical_view(through_ordinal=boundary.ordinal)
+        versions = self._thread_versions(view=view)
+        ref, header = versions[-1]
+        if (ref.entity_type != "main_thread/v1" or ref.entity_id.kind != "resource"
+                or ref.version_id.kind != "resource_version"):
+            raise MainThreadAuthorityError("main-thread header identity is malformed")
+        # Only the original header's registered facts are projected. No
+        # MainThreadReadCut is constructed from an incomplete history.
+        result = {
+            "scope": "registered_main_thread_header_only",
+            "freshness": "observed_current_cut",
+            "task_id": str(self.core.task_id), "branch_id": self.core.branch_id,
+            "canonical_through_ordinal": view.through_ordinal,
+            "boundary_event_id": str(boundary.event_id), "writer_epoch": epoch,
+            "thread_ref": _ref_payload(ref), "header_version_count": len(versions),
+            "recorded_state": header["state"],
+            "next_turn_ordinal": header["next_turn_ordinal"],
+            "active_turn_ref": header["active_turn_ref"],
+            "latest_turn_ref": header["latest_turn_ref"],
+            "latest_committed_turn_ref": header["latest_committed_turn_ref"],
+            "turn_details_checked": False, "child_links_checked": False,
+            "live_process_checked": False, "history_integrity": "not_checked",
+        }
+        if (store.max_ordinal() != view.through_ordinal or store.writer_epoch != epoch
+                or store.get_meta("task_id") != str(self.core.task_id)
+                or store.get_meta("branch_id") != self.core.branch_id):
+            result["freshness"] = "earlier_cut_current_unknown"
+        return result
 
     def capture_read_cut(
             self, *, max_object_bytes: int | None = None,

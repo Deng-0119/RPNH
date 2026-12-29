@@ -124,7 +124,12 @@ class OpenCodeProtocol:
     """Exact active-model projection and a fail-closed HTTP route allowlist."""
 
     def __init__(self, gateway: Any, directory: str, *,
-                 profile: OpenCodeCompatibilityProfile = DEFAULT_PROFILE) -> None:
+                 profile: OpenCodeCompatibilityProfile = DEFAULT_PROFILE,
+                 stable_frontend_messages: bool = False) -> None:
+        if type(stable_frontend_messages) is not bool or (
+                stable_frontend_messages and profile.version.startswith("2.")):
+            raise ValueError("selected ordinary messages require legacy OpenCode")
+        self.stable_frontend_messages = stable_frontend_messages
         self._profile = require_opencode_profile(profile)
         if profile.version.startswith("2.") and type(self) is OpenCodeProtocol:
             raise ValueError(
@@ -543,7 +548,15 @@ class OpenCodeProtocol:
             return Reply(200, result)
         if operation == "command":
             allowed = {"command", "arguments", "agent", "model", "variant", "parts", "messageID"}
-            if set(body) - allowed or body.get("parts") not in (None, []):
+            from cpn.rpnh.stable_frontend_messages import is_selected_message_action
+            chosen_message = (self.stable_frontend_messages
+                              and isinstance(body.get("command"), str)
+                              and isinstance(body.get("arguments", ""), str)
+                              and is_selected_message_action(body["command"], body.get("arguments", "")))
+            if chosen_message:
+                allowed.add("messageReference")
+            if (set(body) - allowed or body.get("parts") not in (None, [])
+                    or ("messageReference" in body and type(body["messageReference"]) is not dict)):
                 raise FrontendError("unsupported_command_input", "Command attachments and overrides are unavailable.", 400)
             name, arguments = body.get("command"), body.get("arguments", "")
             if not isinstance(name, str) or name not in COMMANDS or not isinstance(arguments, str):
@@ -556,12 +569,14 @@ class OpenCodeProtocol:
             identity_model = {
                 "provider": "rpnh", "selection": selection,
                 "reasoning_effort": effort}
-            key = request_identity(
-                name + "\n" + arguments, None, identity_model,
-                self._supplied_id(body, headers))
-            result = self.gateway.call(
-                "command", sid, name, arguments, key,
-                selection_id=selection, reasoning_effort=effort)
+            supplied_id = self._supplied_id(body, headers)
+            if chosen_message and supplied_id is None:
+                raise FrontendError("invalid_request_id", "An explicit selected message identity is required.", 400)
+            key = request_identity(name + "\n" + arguments, None, identity_model, supplied_id)
+            options = {"selection_id": selection, "reasoning_effort": effort}
+            if chosen_message and "messageReference" in body:
+                options["message_reference"] = body["messageReference"]
+            result = self.gateway.call("command", sid, name, arguments, key, **options)
             return Reply(200, self._observation(sid, name, result), {"X-RPNH-Submission-Key": key})
         allowed = {"parts", "messageID", "model", "agent", "variant", "noReply", "format"}
         if set(body) - allowed or (body.get("noReply") is not None and body.get("noReply") is not False):

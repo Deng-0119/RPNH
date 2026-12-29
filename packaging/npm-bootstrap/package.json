@@ -1,20 +1,29 @@
 {
   "name": "rpnh-bootstrap",
-  "version": "0.0.0-private",
-  "private": true,
+  "version": "0.4.0",
+  "description": "RPNH managed installation controller and ordinary Basic entry",
   "type": "module",
-  "bin": {
-    "rpnh-bootstrap": "launch.mjs"
-  },
-  "scripts": {
-    "test": "node --test test-launch.mjs"
-  },
+  "license": "MIT",
   "engines": {
     "node": ">=20"
   },
+  "bin": {
+    "rpnh": "first-run.mjs",
+    "rpnh-bootstrap": "entry.mjs"
+  },
   "files": [
+    "entry.mjs",
+    "first-run.mjs",
+    "convenience.mjs",
     "launch.mjs",
-    "README.md",
-    "README_ZH.md"
-  ]
+    "controller/rpnh_harness-0.4.0-py3-none-any.whl"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Deng-0119/RPNH.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "preview"
+  }
 }

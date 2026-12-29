@@ -11,7 +11,9 @@ from urllib.parse import urlsplit
 
 from cpn.rpnh.llm_contracts import LLMInputTarget
 from cpn.rpnh.runtime_policy import (
-    RuntimePolicy, runtime_policy_from_document,
+    RuntimePolicy, runtime_policy_from_document, REGISTERED_INPUT_HISTORY_FIELD,
+    REGISTRY_CATALOG_DELIVERY_FIELD, MCP_SEMANTIC_MIRROR_FIELD,
+    DELEGATED_LEAF_CAPABILITY_FIELD,
 )
 
 from ._external_provider_recovery import (
@@ -21,6 +23,10 @@ from ._external_provider_recovery import (
 
 
 SCHEMA_VERSION = "llm_execution_selection/v2"
+REGISTERED_INPUT_HISTORY_SCHEMA_VERSION = "llm_execution_selection/v3"
+REGISTRY_CATALOG_DELIVERY_SCHEMA_VERSION = "llm_execution_selection/v4"
+MCP_SEMANTIC_MIRROR_SCHEMA_VERSION = "llm_execution_selection/v5"
+DELEGATED_LEAF_CAPABILITY_SCHEMA_VERSION = "llm_execution_selection/v6"
 LEGACY_SCHEMA_VERSION = "llm_execution_selection/v1"
 _IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
@@ -109,6 +115,18 @@ class LLMExecutionSelection:
     def as_registry_policy(self) -> dict[str, object]:
         """Return non-secret execution policy/provenance without local paths."""
 
+        if (self.runtime_policy.context_registry_catalog_delivery_mode is not None
+                and (self.adapter_kind != "local_process"
+                     or self.normal_history_reasoning_replay is not False)):
+            raise LLMExecutionConfigError("registry catalog delivery requires the private ordinary local-process selection")
+        if (self.runtime_policy.context_mcp_semantic_mirror_mode is not None
+                and (self.adapter_kind != "local_process"
+                     or self.normal_history_reasoning_replay is not False)):
+            raise LLMExecutionConfigError("MCP semantic mirror requires the private ordinary local-process selection")
+        if (self.runtime_policy.delegated_leaf_capability_mode is not None
+                and (self.adapter_kind != "local_process"
+                     or self.normal_history_reasoning_replay is not False)):
+            raise LLMExecutionConfigError("selected delegated leaf requires the private ordinary local-process selection")
         try:
             private: Any = json.loads(self.adapter_config_path.read_bytes())
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -270,21 +288,45 @@ class LLMExecutionSelection:
             raise LLMExecutionConfigError(
                 "LLM execution selection fields are not current")
         version = value.get("schema_version")
-        if version not in {SCHEMA_VERSION, LEGACY_SCHEMA_VERSION}:
+        if version not in {SCHEMA_VERSION, LEGACY_SCHEMA_VERSION, REGISTERED_INPUT_HISTORY_SCHEMA_VERSION, REGISTRY_CATALOG_DELIVERY_SCHEMA_VERSION, MCP_SEMANTIC_MIRROR_SCHEMA_VERSION, DELEGATED_LEAF_CAPABILITY_SCHEMA_VERSION}:
             raise LLMExecutionConfigError(
                 "LLM execution selection schema_version is unsupported")
         allowed_fields = required_fields | legacy_optional_fields
-        if version == SCHEMA_VERSION:
+        if version in {SCHEMA_VERSION, REGISTERED_INPUT_HISTORY_SCHEMA_VERSION, REGISTRY_CATALOG_DELIVERY_SCHEMA_VERSION, MCP_SEMANTIC_MIRROR_SCHEMA_VERSION, DELEGATED_LEAF_CAPABILITY_SCHEMA_VERSION}:
             allowed_fields |= current_fields | {"normal_history_reasoning_replay"}
         if (not required_fields.issubset(value)
                 or set(value) - allowed_fields
-                or (version == SCHEMA_VERSION
+                or (version in {SCHEMA_VERSION, REGISTERED_INPUT_HISTORY_SCHEMA_VERSION, REGISTRY_CATALOG_DELIVERY_SCHEMA_VERSION, MCP_SEMANTIC_MIRROR_SCHEMA_VERSION, DELEGATED_LEAF_CAPABILITY_SCHEMA_VERSION}
                     and not current_fields.issubset(value))):
             raise LLMExecutionConfigError(
                 "LLM execution selection fields are not current")
         adapter_kind = _text(value["adapter_kind"], label="adapter_kind")
         if adapter_kind not in {"external_provider", "local_process"}:
             raise LLMExecutionConfigError("adapter_kind is unsupported")
+        selected_history = version == REGISTERED_INPUT_HISTORY_SCHEMA_VERSION
+        if selected_history and (adapter_kind != "local_process" or
+                not isinstance(value.get("runtime"), Mapping) or
+                REGISTERED_INPUT_HISTORY_FIELD not in value["runtime"] or
+                value.get("normal_history_reasoning_replay", False) is not False):
+            raise LLMExecutionConfigError("v3 selected history requires a private ordinary local-process profile and explicit mode")
+        selected_delivery = version == REGISTRY_CATALOG_DELIVERY_SCHEMA_VERSION
+        if selected_delivery and (adapter_kind != "local_process" or
+                not isinstance(value.get("runtime"), Mapping) or
+                REGISTRY_CATALOG_DELIVERY_FIELD not in value["runtime"] or
+                value.get("normal_history_reasoning_replay", False) is not False):
+            raise LLMExecutionConfigError("v4 registry catalog delivery requires a private ordinary local-process profile and explicit mode")
+        selected_mirror = version == MCP_SEMANTIC_MIRROR_SCHEMA_VERSION
+        if selected_mirror and (adapter_kind != "local_process" or
+                not isinstance(value.get("runtime"), Mapping) or
+                MCP_SEMANTIC_MIRROR_FIELD not in value["runtime"] or
+                value.get("normal_history_reasoning_replay", False) is not False):
+            raise LLMExecutionConfigError("v5 MCP semantic mirror requires a private ordinary local-process profile and explicit mode")
+        selected_leaf = version == DELEGATED_LEAF_CAPABILITY_SCHEMA_VERSION
+        if selected_leaf and (adapter_kind != "local_process" or
+                not isinstance(value.get("runtime"), Mapping) or
+                DELEGATED_LEAF_CAPABILITY_FIELD not in value["runtime"] or
+                value.get("normal_history_reasoning_replay", False) is not False):
+            raise LLMExecutionConfigError("v6 selected delegated leaf requires the private ordinary local-process profile and explicit mode")
         path = Path(_text(
             value["adapter_config_path"], label="adapter_config_path"))
         if not path.is_absolute():
@@ -317,7 +359,7 @@ class LLMExecutionSelection:
         reasoning_effort = None
         supported_reasoning_efforts: tuple[str, ...] = ()
         default_reasoning_effort = None
-        if version == SCHEMA_VERSION:
+        if version in {SCHEMA_VERSION, REGISTERED_INPUT_HISTORY_SCHEMA_VERSION, REGISTRY_CATALOG_DELIVERY_SCHEMA_VERSION, MCP_SEMANTIC_MIRROR_SCHEMA_VERSION, DELEGATED_LEAF_CAPABILITY_SCHEMA_VERSION}:
             physical_profile = _optional_identifier(
                 value["physical_profile"], label="physical_profile")
             logical_selection_id = _optional_identifier(
@@ -363,7 +405,11 @@ class LLMExecutionSelection:
             adapter_config_path=path,
             timeout_seconds=_positive(
                 value["timeout_seconds"], label="timeout_seconds"),
-            runtime_policy=runtime_policy_from_document(value.get("runtime")),
+            runtime_policy=runtime_policy_from_document(value.get("runtime"),
+                    allow_registered_input_history=selected_history or selected_delivery or selected_mirror or selected_leaf,
+                    allow_registry_catalog_delivery=selected_delivery or selected_mirror or selected_leaf,
+                    allow_mcp_semantic_mirror=selected_mirror or selected_leaf,
+                    allow_delegated_leaf_capability=selected_leaf),
             physical_profile=physical_profile,
             logical_selection_id=logical_selection_id,
             reasoning_effort=reasoning_effort,
@@ -399,6 +445,18 @@ def normal_history_reasoning_replay_from_policy(
             or routes[0].get("outbound_model") != model_condition):
         raise LLMExecutionConfigError(
             "normal history reasoning replay requires one exact Chat route/model")
+    # Both full private selection and reduced registered identity reach this
+    # original helper. Only the explicitly selected private v4 Chat SSE
+    # contract excludes provider-specific reasoning replay.
+    profile = policy.get("adapter_profile")
+    if (isinstance(profile, Mapping)
+            and profile.get("config_schema_version")
+            == "external_provider_adapter_config/v4"):
+        options = profile.get("request_options")
+        if (isinstance(options, Mapping)
+                and options.get("stream_completion_mode") == "openai_chat_sse_v1"):
+            raise LLMExecutionConfigError(
+                "optional OpenAI Chat stream does not support provider-specific reasoning replay")
     return True
 
 
@@ -415,7 +473,7 @@ def load_llm_execution_selection(path: Path) -> LLMExecutionSelection:
         if isinstance(raw_adapter_path, str):
             adapter_path = Path(raw_adapter_path).expanduser()
             if not adapter_path.is_absolute():
-                if (document.get("schema_version") == SCHEMA_VERSION
+                if (document.get("schema_version") in {SCHEMA_VERSION, REGISTERED_INPUT_HISTORY_SCHEMA_VERSION, REGISTRY_CATALOG_DELIVERY_SCHEMA_VERSION, MCP_SEMANTIC_MIRROR_SCHEMA_VERSION, DELEGATED_LEAF_CAPABILITY_SCHEMA_VERSION}
                         and re.fullmatch(
                             r"\.\./adapters/[a-z0-9][a-z0-9._-]*\.json",
                             raw_adapter_path) is None):

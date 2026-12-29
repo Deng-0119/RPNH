@@ -68,8 +68,8 @@ def _parser() -> argparse.ArgumentParser:
     bootstrap.add_argument("--select", choices=("auto", "basic", "codex", "opencode", "dsh", "dsh-web"),
                            help="display choice within the complete new installation (default: Basic)")
     bootstrap.add_argument("--combination", help="exact v3/v4 combination ID, required when the target has multiple choices")
-    bootstrap.add_argument("--extra", action="append", default=[], choices=("mcp", "skills"),
-                           help="explicit Python optional dependency; repeat to select both (default: none)")
+    bootstrap.add_argument("--extra", action="append", default=[], choices=("mcp", "skills", "stream-openai"),
+                           help="explicit Python optional dependency; repeat for selected supported extras (default: none)")
     bootstrap.add_argument("--inspect-only", action="store_true", help="read the exact selection without acquisition or installation")
     bootstrap.add_argument("--json", action="store_true")
     reconfigure = commands.add_parser("reconfigure", help="change the complete selection within the same published release")
@@ -85,8 +85,8 @@ def _parser() -> argparse.ArgumentParser:
                              help="display choice for the new installation; omission preserves the current choice")
     reconfigure.add_argument("--combination", help="exact v3/v4 combination ID")
     extras = reconfigure.add_mutually_exclusive_group(required=True)
-    extras.add_argument("--extra", action="append", choices=("mcp", "skills"),
-                        help="complete optional dependency selection; repeat to select both")
+    extras.add_argument("--extra", action="append", choices=("mcp", "skills", "stream-openai"),
+                        help="complete optional dependency selection; repeat for selected supported extras")
     extras.add_argument("--no-extras", action="store_true", help="explicitly select the empty optional dependency set")
     reconfigure.add_argument("--inspect-only", action="store_true")
     reconfigure.add_argument("--json", action="store_true")
@@ -649,6 +649,15 @@ def main(argv=None) -> int:
             print(f"Previous environment activated. Restart with {command}; no task was resumed.")
         return 0
     except (OSError, RuntimeError, ValueError, TypeError, BadZipFile) as exc:
+        # The existing machine output paths retain their exact streams and
+        # schemas. A same-invocation typed startup observation is an optional
+        # local human diagnostic only.
+        if not getattr(options, "json", False):
+            try:
+                from cpn.process_supervision import write_startup_diagnostic
+                write_startup_diagnostic(exc)
+            except BaseException:
+                pass
         if v2_operation:
             from .install_v2 import ActivationError
             value = {"schema_version": "rpnh/update_error/v2", "operation": options.command,

@@ -612,39 +612,10 @@ def classify_registered_operation_recovery(
     )
 
 
-def _owner_interruption_payload_for_active_invocation(
-        core: _RegistryCore, invocation_ref: VersionRef,
-) -> Mapping[str, object] | None:
-    """Describe the one permitted physical call that checkpoint reentry closes."""
+def _active_provider_neutral_authority(
+        core: _RegistryCore, invocation_ref: VersionRef, provider_row, provider):
+    """Resolve the original exact direct attempt chain, also in an open firing."""
 
-    persisted = _persisted_llm_owner_interruption(
-        core, invocation_ref=invocation_ref)
-    if persisted is not None:
-        if persisted.get("invocation_ref") != _ref_payload(invocation_ref):
-            raise ResourceIntegrityFault(
-                "LLM owner interruption belongs to another invocation")
-        return None
-
-    provider_rows = core.event_store.object_rows_by_producer(
-        invocation_ref.entity_id,
-        object_types=("provider_attempt_spec/v1",))
-    pending = []
-    for row in provider_rows:
-        events = tuple(
-            event for event in core.event_store.list_events_by_aggregate(
-                str(row["logical_id"]))
-            if event.event_type.startswith("provider_attempt_"))
-        if not events:
-            raise ResourceIntegrityFault(
-                "provider attempt lacks its durable lifecycle")
-        if events[-1].event_type == "provider_attempt_submission_permitted/v2":
-            pending.append((row, json.loads(str(row["metadata_json"]))))
-    if not pending:
-        return None
-    if len(pending) != 1:
-        raise ResourceIntegrityFault(
-            "active firing has multiple unresolved physical provider attempts")
-    provider_row, provider = pending[0]
     provider_ref = VersionRef(
         "provider_attempt_spec/v1",
         TypedId.parse(str(provider_row["logical_id"]),
@@ -701,6 +672,141 @@ def _owner_interruption_payload_for_active_invocation(
             != _ref_payload(invocation_ref)):
         raise ResourceIntegrityFault(
             "unresolved neutral attempt differs from the active invocation")
+    return provider_ref, neutral_ref, llm_invocation_ref, llm_invocation
+
+
+def _observed_normal_owner_interruption_payload(
+        core: _RegistryCore, kernel: _ResourceServiceKernel, context,
+        provider, events, authority,
+) -> Mapping[str, object]:
+    """Observe but never decode or resubmit the old normal-turn raw return."""
+    provider_ref, neutral_ref, llm_invocation_ref, llm_invocation = authority
+    invocation_ref = context.invocation_ref
+    call_ref = _version_from_payload(provider["llm_call_ref"])
+    _call_row, call = _registered(core, call_ref, "llm_call_spec/v2")
+    expected_binding = _ref_payload(context.operation_binding_ref)
+    if (llm_invocation.get("invocation_kind") != "normal_turn"
+            or llm_invocation.get("invocation_ref") != _ref_payload(invocation_ref)
+            or llm_invocation.get("operation_binding_ref") != expected_binding
+            or provider.get("operation_binding_ref") != expected_binding
+            or call.get("llm_call_ref") != _ref_payload(call_ref)
+            or call.get("invocation_ref") != _ref_payload(invocation_ref)
+            or call.get("operation_binding_ref") != expected_binding
+            or call.get("agent_loop_ref") != llm_invocation.get("agent_loop_ref")
+            or call.get("turn_sequence") != llm_invocation.get("turn_sequence")
+            or provider.get("request_resource_ref") != call.get("request_resource_ref")
+            or call.get("request_resource_ref") != llm_invocation.get("request_resource_ref")):
+        raise ResourceIntegrityFault(
+            "observed raw differs from its normal-turn invocation authority")
+    observed = tuple(e for e in events
+                     if e.event_type == "provider_attempt_submission_observed/v1")
+    if (len(observed) != 1 or observed[0] != events[-1]
+            or observed[0].payload.get("provider_attempt_ref") != _ref_payload(provider_ref)
+            or observed[0].payload.get("llm_call_ref") != _ref_payload(call_ref)
+            or observed[0].payload.get("invocation_ref") != _ref_payload(invocation_ref)):
+        raise ResourceIntegrityFault(
+            "observed owner reentry lacks one exact durable raw return")
+    if core.event_store.list_events_by_aggregate(
+            str(neutral_ref.entity_id),
+            event_types=("llm_invocation_failed/v1", "llm_invocation_interrupted/v1",
+                         "llm_invocation_owner_interrupted/v1",
+                         "llm_invocation_succeeded/v1")):
+        raise ResourceIntegrityFault(
+            "observed raw neutral attempt already has a terminal fact")
+    if core.event_store.list_events_by_aggregate(
+            str(call_ref.entity_id),
+            event_types=("llm_call_result_adopted/v1", "llm_call_candidate_not_adopted/v1",
+                         "llm_call_failed/v1", "llm_call_owner_interrupted/v1",
+                         "llm_call_submission_unknown/v1")):
+        raise ResourceIntegrityFault(
+            "observed raw call already has a disposition")
+    response_ref = _resource_from_payload(observed[0].payload["response_resource_ref"])
+    # The existing exact firing-local resolver is essential: the unfinished
+    # firing's raw resource is not necessarily in the canonical business cut.
+    prepared = kernel._firing_prepared(context, response_ref)
+    origin = prepared.metadata.get("origin")
+    if (prepared.metadata.get("origin_kind") != "provider_raw_response"
+            or not isinstance(origin, Mapping)
+            or origin.get("primary_ref") != _ref_payload(provider_ref)
+            or origin.get("secondary_ref") != _ref_payload(call_ref)
+            or prepared.size != observed[0].payload.get("response_size")):
+        raise ResourceIntegrityFault(
+            "observed owner reentry raw resource differs from the durable return")
+    core.event_store.require_canonical_attempt_response(
+        provider_ref, response_ref.as_version_ref())
+    kernel._verify_firing_registered(context, response_ref, prepared=prepared)
+    return {
+        "provider_attempt_id": str(provider_ref.entity_id),
+        "llm_invocation_ref": _ref_payload(llm_invocation_ref),
+        "llm_invocation_attempt_ref": _ref_payload(neutral_ref),
+        "provider_attempt_ref": _ref_payload(provider_ref),
+        "llm_call_ref": _ref_payload(call_ref),
+        "invocation_ref": _ref_payload(invocation_ref),
+        "submission_state": "response_complete",
+    }
+
+
+def _owner_interruption_payload_for_active_invocation(
+        core: _RegistryCore, invocation_ref: VersionRef, *,
+        kernel: _ResourceServiceKernel | None = None,
+        context=None, checkpoint_reentry: bool = False,
+) -> Mapping[str, object] | None:
+    """Describe a sole unresolved physical call; observed raw needs reentry."""
+
+    persisted = _persisted_llm_owner_interruption(
+        core, invocation_ref=invocation_ref)
+    if persisted is not None:
+        if persisted.get("invocation_ref") != _ref_payload(invocation_ref):
+            raise ResourceIntegrityFault(
+                "LLM owner interruption belongs to another invocation")
+        return None
+
+    provider_rows = core.event_store.object_rows_by_producer(
+        invocation_ref.entity_id,
+        object_types=("provider_attempt_spec/v1",))
+    pending = []
+    observed_normal = []
+    for row in provider_rows:
+        events = tuple(
+            event for event in core.event_store.list_events_by_aggregate(
+                str(row["logical_id"]))
+            if event.event_type.startswith("provider_attempt_"))
+        if not events:
+            raise ResourceIntegrityFault(
+                "provider attempt lacks its durable lifecycle")
+        if events[-1].event_type == "provider_attempt_submission_permitted/v2":
+            pending.append((row, json.loads(str(row["metadata_json"]))))
+        elif (checkpoint_reentry
+                and events[-1].event_type
+                == "provider_attempt_submission_observed/v1"):
+            provider = json.loads(str(row["metadata_json"]))
+            call_ref = provider.get("llm_call_ref")
+            if (not isinstance(call_ref, Mapping)
+                    or call_ref.get("entity_type") != "llm_call_spec/v2"):
+                continue
+            authority = _active_provider_neutral_authority(
+                core, invocation_ref, row, provider)
+            if authority[3].get("invocation_kind") == "normal_turn":
+                observed_normal.append((provider, events, authority))
+    if observed_normal:
+        if pending or len(observed_normal) != 1:
+            raise ResourceIntegrityFault(
+                "active firing has multiple unresolved physical provider attempts")
+        if kernel is None or context is None:
+            raise ResourceIntegrityFault(
+                "observed owner reentry lacks the exact active firing authority")
+        provider, events, authority = observed_normal[0]
+        return _observed_normal_owner_interruption_payload(
+            core, kernel, context, provider, events, authority)
+    if not pending:
+        return None
+    if len(pending) != 1:
+        raise ResourceIntegrityFault(
+            "active firing has multiple unresolved physical provider attempts")
+    provider_row, provider = pending[0]
+    provider_ref, neutral_ref, llm_invocation_ref, llm_invocation = (
+        _active_provider_neutral_authority(
+            core, invocation_ref, provider_row, provider))
     failures = tuple(
         event for event in core.event_store.list_events_by_aggregate(
             str(neutral_ref.entity_id),
@@ -780,9 +886,246 @@ def classify_registered_operation_interruption(
         llm_owner_interruption_payload=(
             _owner_interruption_payload_for_active_invocation(
                 core,
-                execution.operation.canonical.context.invocation_ref)),
+                execution.operation.canonical.context.invocation_ref,
+                kernel=kernel, context=execution.operation.canonical.context,
+                checkpoint_reentry=checkpoint_reentry)),
         checkpoint_reentry=checkpoint_reentry,
     )
+
+
+def _pre_agent_workspace_checkpoint_supersession_only(
+        core: _RegistryCore, kernel: _ResourceServiceKernel, registration,
+        recovery: RegisteredOperationInterruptionRecovery, *,
+        preflight_run: Mapping[str, object]) -> bool:
+    """Recognize only an exact stock pre-AgentLoop Start for selected reentry.
+
+    The caller has already bound the replacement Owner and selected its
+    committed checkpoint. True leaves the old root provisional for the
+    ordinary supersession transaction. This is not a settlement operation.
+    """
+    if (type(recovery) is not RegisteredOperationInterruptionRecovery
+            or not recovery.checkpoint_reentry
+            or recovery.llm_owner_interruption_payload is not None
+            or core.read_only
+            or core.writer_epoch <= recovery.stale_writer_fencing_epoch
+            or core.event_store.writer_epoch != core.writer_epoch):
+        return False
+
+    from ..registration import Registration
+    from cpn.components.executors import execute_default_operation
+    from .run_authority import current_run_execution_authority
+
+    execution = recovery.execution
+    operation = execution.operation
+    context = operation.canonical.context
+    firing = operation.firing
+    key = operation.spec.executor_key
+    if (key != "rpnh/default-agent/v1" or operation.spec.transport != "llm"
+            or type(registration) is not Registration
+            or registration.resolve("executor", key) is not execute_default_operation
+            or registration.declaration("executor", key).get("identity") != {
+                "implementation_id": "components.execute_default_operation",
+                "revision": "v1"}
+            or registration.declaration("executor", key).get("contracts", {}).get(
+                "transport") != "llm"
+            or context.origin != "petri_operation"
+            or context.own_transition_firing_ref != firing.transition_firing_ref
+            or context.parent_invocation_ref is not None
+            or context.accounting_parent_invocation_ref != context.invocation_ref):
+        return False
+
+    _, current = current_run_execution_authority(core, kernel)
+    generation = current.get("execution_generation", 0)
+    if (current.get("status") != "running"
+            or current.get("terminal_evidence_ref") is not None
+            or type(generation) is not int
+            or current.get("run_ref") != preflight_run.get("run_ref")
+            or current.get("task_ref") != _ref_payload(context.task_ref)
+            or current.get("task_ref") != preflight_run.get("task_ref")
+            or generation != preflight_run.get("execution_generation", 0)):
+        return False
+
+    # Prove the actual declared private-workspace template, not a view, a
+    # physical directory, or an inferred workspace of another invocation.
+    binding = kernel._exact_object(
+        context.operation_binding_ref, expected_type="operation_binding/v1").metadata
+    raw_template = binding.get("workspace_binding_ref")
+    if not isinstance(raw_template, Mapping):
+        return False
+    template = kernel._exact_object(_version_from_payload(raw_template),
+                                    expected_type="workspace_binding/v1").metadata
+    if (template.get("binding_kind") != "lineage_template"
+            or template.get("operation_binding_ref") != _ref_payload(
+                context.operation_binding_ref)):
+        return False
+
+    store = core.event_store
+    publication = store.firing_publication_for_invocation(context.invocation_ref.version_id)
+    if (publication is None or publication["state"] != "PROVISIONAL"
+            or publication["firing_version_id"] != str(firing.transition_firing_ref.version_id)
+            or publication["invocation_version_id"] != str(context.invocation_ref.version_id)
+            or publication["operation_binding_version_id"] != str(context.operation_binding_ref.version_id)
+            or publication["admission_checkpoint_version_id"] != str(
+                context.admission_marking_checkpoint_ref.version_id)):
+        return False
+
+    # The original commit guard groups the entire transaction into its
+    # producer's firing root. Stock commit_start places NEW, firing_view
+    # and its start event together in this same exact root. Inspect only
+    # this root's durable metadata/receipts; no body or filesystem scan.
+    record = store.ordered_firing_record(firing.transition_firing_ref.version_id)
+    rows = tuple(store.provisional_firing_object_rows(firing.transition_firing_ref.version_id))
+    events = tuple(record["events"])
+    members = tuple(record["temporary_members"])
+    if (record["state"] != "PROVISIONAL" or record["successor_checkpoint"] is not None
+            or record["firing_completion"] is not None
+            or {key for kind, key in members if kind == "object"}
+                != {str(row["version_id"]) for row in rows}
+            or {key for kind, key in members if kind == "event"}
+                != {str(event.event_id) for event in events}):
+        return False
+
+    # Positive finite set: only the original five admitted objects and
+    # the exact receipt-backed Petri input objects already verified by
+    # read-only classification. Any unknown object (including Loop,
+    # workspace view, output, provider, tool, child or extra delivery)
+    # retains the ordinary recovery path.
+    expected = {}
+    def include(ref):
+        key = str(ref.version_id)
+        value = (ref.entity_type, str(ref.entity_id))
+        if key in expected and expected[key] != value:
+            raise ResourceIntegrityFault("checkpoint reentry found conflicting input identity")
+        expected[key] = value
+
+    for ref in (
+            context.invocation_ref, firing.transition_firing_ref,
+            firing.firing_admission_ref, execution.operation_execution_lease_ref,
+            firing.claim_marking_delta_ref):
+        include(ref)
+    by_version = {str(row["version_id"]): row for row in rows}
+    deliveries = set()
+    observed_reads = set()
+    acknowledgements = set()
+    for item in operation.inputs:
+        if type(item.artifact) is not HistoricalPetriInputArtifact:
+            return False
+        receipt = item.artifact.receipt
+        if receipt.exact_resource_ref != item.resource_ref:
+            return False
+        witness_row = by_version.get(str(receipt.witness_ref.version_id))
+        if witness_row is None or witness_row["object_type"] != "resource_release_witness/v1":
+            return False
+        witness = json.loads(str(witness_row["metadata_json"]))
+        if (witness.get("context_ref") != _ref_payload(context.invocation_ref)
+                or witness.get("resource_ref") != _resource_payload(item.resource_ref)
+                or witness.get("boundary") != "petri_input"):
+            return False
+        prepared = _version_from_payload(witness["delivery_ref"])
+        if (prepared.entity_type != "resource_delivery/v1"
+                or prepared.entity_id != receipt.authorized_delivery_ref.entity_id
+                or prepared.entity_id != receipt.terminal_delivery_ref.entity_id):
+            return False
+        for ref in (prepared, receipt.authorized_delivery_ref, receipt.terminal_delivery_ref,
+                    receipt.witness_ref, receipt.boundary_receipt_ref):
+            include(ref)
+        deliveries.add(str(prepared.entity_id))
+        observed_reads.add(str(receipt.observed_read_event_id))
+        acknowledgements.add(str(receipt.terminal_event_id))
+    if (set(by_version) != set(expected) or any(
+            (str(row["object_type"]), str(row["logical_id"])) != expected[version]
+            or (row["producer_invocation_id"] != str(context.invocation_ref.entity_id)
+                and not (version == str(context.invocation_ref.version_id)
+                         and row["producer_invocation_id"] is None))
+            for version, row in by_version.items())):
+        return False
+
+    starts = tuple(event for event in events
+                   if event.event_type == "operation_execution_started/v1")
+    if (len(starts) != 1 or starts[0].event_id != execution.start_event_id
+            or starts[0].producer_invocation_id != context.invocation_ref.entity_id
+            or starts[0].writer_fencing_epoch != recovery.stale_writer_fencing_epoch
+            or dict(starts[0].payload) != operation_start_payload(
+                operation, execution.admission_head,
+                execution.declaration_terminal_delivery_ref)):
+        return False
+    start = starts[0]
+    base_events = {
+        "firing_admitted/v1": str(firing.transition_firing_ref.entity_id),
+        "transition_firing_started/v1": str(firing.transition_firing_ref.entity_id),
+        "invocation_started/v1": str(context.invocation_ref.entity_id),
+        "operation_dispatch_reserved/v1": str(execution.operation_execution_lease_ref.entity_id),
+    }
+    known_relations = {
+        "firing_of_node", "firing_in_net", "invocation_of_firing",
+        "invocation_as_principal", "invocation_uses_binding", "derived_from",
+        "invocation_governed_by_limits", "invocation_uses_lease",
+        "invocation_uses_agent", "invocation_in_activation", "read_by",
+    }
+    prior_generation_refs = []
+    invocation_endpoint = {"entity_type": context.invocation_ref.entity_type,
+                           "entity_id": str(context.invocation_ref.entity_id),
+                           "version_id": str(context.invocation_ref.version_id)}
+    for event in events:
+        typ = event.event_type
+        if event.ordinal > start.ordinal:
+            # In stock Start the only later fact in that exact transaction
+            # is its commit marker. A later independent fact is not known
+            # to be effect-free; never infer that it did not happen.
+            if (typ != "transaction_committed/v1"
+                    or event.transaction_id != start.transaction_id):
+                return False
+        if typ == "operation_execution_started/v1" or typ == "transaction_committed/v1":
+            continue
+        if typ in base_events:
+            if event.aggregate_id != base_events[typ]:
+                return False
+        elif typ == "object_version_published/v1":
+            if str(event.payload.get("version_id")) not in expected:
+                return False
+        elif typ == "relation_published/v1":
+            relation_type = event.payload.get("relation_type")
+            if relation_type not in known_relations:
+                return False
+            target = event.payload.get("target")
+            if (relation_type == "derived_from"
+                    and event.payload.get("source") == invocation_endpoint
+                    and isinstance(target, Mapping)
+                    and target.get("entity_type") == "run_execution_authority/v1"):
+                prior_generation_refs.append(VersionRef(
+                    str(target["entity_type"]), TypedId.parse(str(target["entity_id"])),
+                    TypedId.parse(str(target["version_id"]))))
+        elif typ in {"resource_delivery_prepared/v1", "resource_release_authorized/v1"}:
+            if event.aggregate_id not in deliveries:
+                return False
+        elif typ == "resource_delivery_acknowledged/v1":
+            if str(event.event_id) not in acknowledgements:
+                return False
+        elif typ == "observed_read/v1":
+            if str(event.event_id) not in observed_reads:
+                return False
+        else:
+            # Provider/neutral attempts, tools, actions, any unknown event
+            # and any existing later durable effect all use the old route.
+            return False
+    if len(prior_generation_refs) != 1:
+        return False
+    prior_authority = kernel._exact_object(
+        prior_generation_refs[0], expected_type="run_execution_authority/v1").metadata
+    if (prior_authority.get("run_ref") != current.get("run_ref")
+            or prior_authority.get("task_ref") != current.get("task_ref")
+            or prior_authority.get("execution_generation", 0) != generation):
+        return False
+
+    # Same existing active/claims/lease/completion/current marking proof as
+    # original interruption recovery, against the actual replacement writer.
+    # Do not catch an integrity fault and reinterpret it as an empty workspace.
+    selected, event, stale_epoch = _validate_recovery_shape(
+        core, kernel, current_run=current, expected_firing=firing,
+        completion_required=False, allow_owner_interruption=True,
+        checkpoint_reentry=True)
+    return (event is None and selected == firing
+            and stale_epoch == recovery.stale_writer_fencing_epoch)
 
 
 def _record_recovered_llm_owner_interruption(
@@ -871,6 +1214,21 @@ def recover_registered_operation_interruption(
             or stale_epoch != recovery.stale_writer_fencing_epoch):
         raise ResourceIntegrityFault(
             "registered-operation interruption crossed its preflight authority")
+    payload = recovery.llm_owner_interruption_payload
+    if payload is not None and payload.get("submission_state") == "response_complete":
+        if not recovery.checkpoint_reentry:
+            raise ResourceIntegrityFault(
+                "observed raw may only close through selected checkpoint reentry")
+        invocation_context = recovery.execution.operation.canonical.context
+        existing = _persisted_llm_owner_interruption(
+            core, invocation_ref=invocation_context.invocation_ref)
+        if existing is None:
+            existing = _owner_interruption_payload_for_active_invocation(
+                core, invocation_context.invocation_ref, kernel=kernel,
+                context=invocation_context, checkpoint_reentry=True)
+        if existing is None or dict(existing) != dict(payload):
+            raise ResourceIntegrityFault(
+                "observed raw owner reentry changed after read-only preflight")
     outputs = register_operation_outputs(
         repository, recovery.execution, (),
         selected_outcome_id="interrupted",

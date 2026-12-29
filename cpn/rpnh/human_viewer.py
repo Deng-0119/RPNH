@@ -6,6 +6,8 @@ No user JSON, memory writer, local-byte ACK or expired witness can mint it.
 """
 from __future__ import annotations
 
+from .registry._event_store.catalog_command_storage import load_command_row
+
 from dataclasses import dataclass
 import json
 import re
@@ -227,8 +229,8 @@ def _existing_boundary(live):
     binding = json.loads(live.binding_bytes)
     evidence = _transport_evidence(json.loads(value["consumer_evidence"]), binding, outcome=outcome)
     with core.event_store.connect() as db:
-        tx = db.execute("SELECT command_json FROM transactions WHERE transaction_id=?", (row["transaction_id"],)).fetchone()
-    action = json.loads(tx["command_json"]).get("user_collaboration")
+        tx = db.execute("SELECT command_json,idempotency_key FROM transactions WHERE transaction_id=?", (row["transaction_id"],)).fetchone()
+    action = load_command_row(tx).get("user_collaboration")
     if (value["delivery_ref"] != binding["delivery_ref"] or value["witness_ref"] != binding["witness_ref"]
             or value["boundary"] != "human_viewer" or action != {
                 "session_ref": binding["session_ref"], "actor": binding["actor"], "action_ref": None,
@@ -325,9 +327,9 @@ def complete_human_viewer_operation(owner, execution):
             row_ref(chain["stages"]["release_authorized"][0]), row_ref(chain["witness"][0]),
             channel=evidence.get("broker_channel_id"))
         _transport_evidence(evidence, expected, outcome="acknowledged")
-        transaction = db.execute("SELECT command_json FROM transactions WHERE transaction_id=?",
+        transaction = db.execute("SELECT command_json,idempotency_key FROM transactions WHERE transaction_id=?",
             (boundary_row["transaction_id"],)).fetchone()
-        action = json.loads(transaction["command_json"]).get("user_collaboration")
+        action = load_command_row(transaction).get("user_collaboration")
         if action != {"kind": TRANSPORT_ACTION, "action_ref": None,
                 "session_ref": expected["session_ref"], "actor": expected["actor"]}:
             raise RegistryConflict("HUMAN_VIEWER_PENDING: receipt lacks original trusted transport authority")
@@ -501,7 +503,7 @@ def read_human_viewer_progress(owner, *, session, material_command_id=None, mate
             _transport_evidence(evidence, binding, outcome=outcome)
             tx = db.execute("SELECT command_json,idempotency_key FROM transactions WHERE transaction_id=?",
                 (boundary_row["transaction_id"],)).fetchone()
-            action = json.loads(tx["command_json"]).get("user_collaboration") if tx is not None else None
+            action = load_command_row(tx).get("user_collaboration") if tx is not None else None
             if (boundary["delivery_ref"] != row_ref(released_row) or boundary["witness_ref"] != row_ref(witness_row)
                     or tx is None or tx["idempotency_key"] != "human-viewer:" + admission["invocation_ref"]["version_id"] + ":boundary:boundary-receipt"
                     or action != {"kind": TRANSPORT_ACTION if outcome == "acknowledged" else UNKNOWN_ACTION,

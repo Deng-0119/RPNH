@@ -4,6 +4,7 @@ import { constants } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { projectionStyle } from './projection_frames.ts'
+import { SELECTED_TEXT_PANEL_SOURCE } from './selected_text_panel.ts'
 
 export const FRONTEND_DIR = dirname(fileURLToPath(import.meta.url))
 export const DESCRIPTOR_PACKAGES = ['dsh-api-session-controller', 'dsh-api-workspace-controller',
@@ -81,11 +82,55 @@ export async function prepareOfficialHost(): Promise<void> {
   await mkdir(bridge, { recursive: true })
   await writeFile(resolve(bridge, 'package.json'), JSON.stringify({ name: '@rpnh/dsh-bound-session', version: '1.0.0',
     type: 'module', exports: { '.': './host.ts', './client': './client.js', './package.json': './package.json' },
-    dsh: { client: { platform: 'web', inject: ['@deepseek-ai/dsh-client-ui-workspace'] } } }))
+    dsh: { client: { platform: 'web', inject: ['@deepseek-ai/dsh-client-ui-workspace', '@deepseek-ai/dsh-client-ui-commands'] } } }))
   await writeFile(resolve(bridge, 'host.ts'), 'export function apply() {}\n')
   await writeFile(resolve(bridge, 'client.js'), `window.__ModuleLoader__.load({id:'@rpnh/dsh-bound-session',factory(){return {
-    inject:['uiWorkspace','sessions','workspaces','remote','conversation'],apply(ctx){ctx.effect(()=>{
+    inject:['uiWorkspace','sessions','workspaces','remote','remote.commands','conversation','commandUi'],apply(ctx){ctx.effect(()=>{
       let opened=false;const id=window.__RPNH_BOUND_SESSION__;
+${SELECTED_TEXT_PANEL_SOURCE}
+      let privateReceipt;
+      const removeReceipt=()=>{if(privateReceipt){privateReceipt.remove();privateReceipt=undefined}};
+      // The official command UI emits this event only in the requesting
+      // browser after its direct Remote result; never use session journal.
+      const selectedReceipt=ctx.on('command/executed',(sessionId,name,result)=>{
+        if(sessionId!==id||typeof result?.text!=='string')return;
+        let value;if(name==='rpnh-task'){try{value=JSON.parse(result.text)}catch{}}
+        if(name!=='rpnh-task'||value?.format!=='rpnh/selected-message-direct-result/v1'){
+          if(window.__RPNH_SELECTED_TEXT_AGENT__!==true||(name!=='rpnh-tasks'&&name!=='rpnh-task'))return;
+          removeReceipt();
+          const dialog=document.createElement('dialog');privateReceipt=dialog;
+          Object.assign(dialog.style,{maxWidth:'min(90vw, 56rem)',padding:'1.25rem',borderRadius:'0.75rem',color:'CanvasText',background:'Canvas'});
+          const title=document.createElement('h3');title.textContent='Current /'+name+' command receipt';dialog.append(title);
+          const label=document.createElement('p');label.textContent=String(result.kind??'UNKNOWN')+' — a command response is not necessarily a completed task.';dialog.append(label);
+          const body=document.createElement('pre');body.textContent=result.text;
+          Object.assign(body.style,{whiteSpace:'pre-wrap',overflowWrap:'anywhere'});dialog.append(body);
+          const close=document.createElement('button');close.type='button';close.textContent='Close';close.addEventListener('click',removeReceipt);dialog.append(close);
+          dialog.addEventListener('cancel',event=>{event.preventDefault();removeReceipt()});document.body.append(dialog);
+          try{dialog.showModal()}catch{dialog.open=true}
+          return
+        }
+        removeReceipt();
+        const dialog=document.createElement('dialog');privateReceipt=dialog;
+        Object.assign(dialog.style,{maxWidth:'min(90vw, 56rem)',padding:'1.25rem',borderRadius:'0.75rem',color:'CanvasText',background:'Canvas'});
+        const title=document.createElement('h3');title.textContent='Private selected-message receipt';dialog.append(title);
+        const label=document.createElement('p');label.textContent=String(value.status??'UNKNOWN')+' — an observed command receipt is not proof of delivery.';dialog.append(label);
+        const addText=(caption,text)=>{
+          if(typeof text!=='string')return;
+          const heading=document.createElement('label');heading.textContent=caption;heading.style.display='block';dialog.append(heading);
+          const area=document.createElement('textarea');area.readOnly=true;area.value=text;area.rows=5;area.setAttribute('aria-label',caption);
+          Object.assign(area.style,{width:'min(80vw, 50rem)',display:'block',fontFamily:'monospace'});heading.append(area);
+          const copy=document.createElement('button');copy.type='button';copy.textContent='Select / copy';
+          copy.addEventListener('click',()=>{area.focus();area.select();try{navigator.clipboard?.writeText(area.value)?.catch(()=>{})}catch{}});dialog.append(copy);
+        };
+        addText('Prepared reference — copy and retain it before closing',value.messageReferenceText);
+        addText('Exact native reply',value.nativeReplyText);
+        addText('Observation',JSON.stringify({observation:value.observation,code:value.code,refresh:value.refresh,presentation:value.presentation},null,2));
+        const close=document.createElement('button');close.type='button';close.textContent='Close';
+        close.addEventListener('click',removeReceipt);dialog.append(close);
+        dialog.addEventListener('cancel',event=>{event.preventDefault();removeReceipt()});
+        document.body.append(dialog);
+        try{dialog.showModal()}catch{dialog.open=true}
+      });
       const notice=ctx.remote.$on('api-session/error',(sessionId,message)=>{
         if(sessionId!==id)return;const scope=ctx.sessions.scope(id);
         if(scope)ctx.conversation.input.for(scope).notify('info',message);
@@ -93,7 +138,7 @@ export async function prepareOfficialHost(): Promise<void> {
       const open=()=>{if(opened||ctx.sessions.list.getSnapshot().phase!=='ready'||ctx.workspaces.list.getSnapshot().phase!=='ready'||!ctx.sessions.list.getSnapshot().byId[id])return;
         opened=true;ctx.uiWorkspace.openSession(id)};
       const sessions=ctx.sessions.list.subscribe(open),workspaces=ctx.workspaces.list.subscribe(open);open();
-      return()=>{sessions();workspaces();notice()}
+      return()=>{sessions();workspaces();notice();selectedReceipt();removeReceipt();removeSelectedTextPanel()}
     })}
   }}});\n`)
   entries.push({ id: 'bound-session', name: resolve(bridge, 'host.ts') })

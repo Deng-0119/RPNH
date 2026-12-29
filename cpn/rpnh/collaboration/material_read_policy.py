@@ -67,6 +67,10 @@ def project_material_fields(core, reference, fields, *, source_cut=None):
     from ..material_body_policy import resolve_material_body_availability
     current = resolve_material_body_availability(core, ref, source_cut=source_cut)
     governed = source_governs_materials(core)
+    return _material_fields(fields, current, governed)
+
+
+def _material_fields(fields, current, governed):
     availability = current.get("availability")
     if availability not in {"available", "disabled", "unknown"}:
         raise MaterialReadPolicyError("MATERIAL_AVAILABILITY_UNKNOWN")
@@ -78,6 +82,38 @@ def project_material_fields(core, reference, fields, *, source_cut=None):
             else "unavailable"}
     return {key: deepcopy(value) for key, value in fields.items()
             if key in STRUCTURAL_RESOURCE_FIELDS}, public
+
+
+def _project_current_material_fields_at(core, db, entries, *, source_cut, current_upper):
+    """One local owner Viewer response, one caller-owned current read snapshot.
+
+    This supplies no authorization. Each selected exact reference still uses
+    the original current availability, adopted literal FILE carrier and
+    structural-field rules; only the source-wide governance proof is shared.
+    Only the public field projection leaves this call; its proof is not retained.
+    """
+    from ..material_body_policy import _resolve_body_availability
+    from ..registry._event_store.material_availability import source_governs_materials_at
+    proof = None
+
+    def source_governed():
+        nonlocal proof
+        if proof is None:
+            proof = source_governs_materials_at(core.event_store, db, core.task_id)
+        return proof
+
+    projected = []
+    for reference, fields in entries:
+        ref = local_resource_ref(reference)
+        if ref is None:
+            projected.append((deepcopy(fields), None))
+            continue
+        current = _resolve_body_availability(core.event_store, db, core.task_id, ref,
+            source_cut=source_cut, source_governed=source_governed)
+        if current.get("availability_as_of") != current_upper:
+            raise MaterialReadPolicyError("MATERIAL_AVAILABILITY_UNKNOWN")
+        projected.append(_material_fields(fields, current, source_governed()))
+    return projected
 
 
 def require_untracked_material_read(core, reference, *, purpose):

@@ -407,6 +407,7 @@ class ProjectEndpoint:
                         raise RegistryConflict("adoption retry changed its original runtime transfer plan")
                     return {"status": "ADOPTED", "replayed": True, "receipt": existing_receipt}
                 raise RegistryConflict("adoption decision exists without completed receipt; inspect original owner pending edit before retry")
+            self.owner.control.edits._protected_pending_guard()
             plan = prepare_replacement(self.owner, value.module,
                 marking_mapping=request["marking_mapping"],
                 retire_token_refs=tuple(self._version(r, "petri_token/v1") for r in request["retire_token_refs"]),

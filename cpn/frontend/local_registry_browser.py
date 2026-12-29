@@ -238,27 +238,75 @@ class LocalRegistryBrowserProvider:
             # Material still requires the original captured file witnesses.
             return None
 
-    def _project_current(self, result):
-        from cpn.rpnh.collaboration.material_read_policy import project_material_fields
-        result = deepcopy(result)
+    def _material_projection_scope_key(self, db):
+        """Bind the optimization to the current authority and DB read snapshot."""
+        from cpn.rpnh.collaboration.sources import _local_source_identity_at
+        meta = dict(db.execute("SELECT key, value FROM registry_meta "
+            "WHERE key IN ('task_id','task_ref','writer_epoch')").fetchall())
+        identity = _local_source_identity_at(self._core, db)
+        if (meta.get('task_id') != self.task_id
+                or meta.get('task_ref') != self._position_task_ref_raw
+                or identity != self._source):
+            raise RegistryBrowserError('access_changed')
+        try:
+            epoch = int(meta['writer_epoch'])
+        except (KeyError, ValueError, TypeError):
+            # This legacy/ambiguous source cannot establish the shared proof.
+            return None
+        row = db.execute('SELECT ordinal,event_id FROM events ORDER BY ordinal DESC LIMIT 1').fetchone()
+        upper, head = (int(row[0]), row[1]) if row is not None else (0, None)
+        return (self.task_id, self.source_id, identity, meta.get('task_ref'), epoch, upper, head)
 
-        def project(value, cut):
-            reference = value.get('entry_ref')
-            if reference is None:
-                return
-            fields, current = project_material_fields(self._core, reference,
-                value.get('fields', {}), source_cut=cut)
+    def _project_current(self, result):
+        from cpn.rpnh.collaboration.material_read_policy import (
+            local_resource_ref, project_material_fields, _project_current_material_fields_at)
+
+        def targets(value):
+            return [item for item in (value, *value.get('entries', ()),
+                *value.get('linked_entries', ())) if item.get('entry_ref') is not None]
+
+        def apply_projection(value, fields, current):
             if current is not None:
                 if 'fields' in value:
                     value['fields'] = fields
                 value.update(current, material_may_be_available=False)
 
-        cut = result.get('source_cut')
-        project(result, cut)
-        for entry in result.get('entries', ()):
-            project(entry, cut)
-        for link in result.get('linked_entries', ()):
-            project(link, cut)
+        # Preserve the original path for single-resource or nonresource responses;
+        # the separate managed Registry Reader and direct body paths are unchanged.
+        source_cut = result.get('source_cut')
+        if (result.get('action') in {'list', 'versions', 'record'}
+                and sum(local_resource_ref(value['entry_ref']) is not None
+                        for value in targets(result)) >= 2):
+            store = self._core.event_store
+            staged = deepcopy(result)
+            values = targets(staged)
+            with store.connection_scope() as db:
+                db.execute('BEGIN')
+                before = self._material_projection_scope_key(db)
+                if before is not None:
+                    projected = _project_current_material_fields_at(self._core, db,
+                        [(value['entry_ref'], value.get('fields', {})) for value in values],
+                        source_cut=source_cut, current_upper=before[-2])
+                    for value, (fields, current) in zip(values, projected, strict=True):
+                        apply_projection(value, fields, current)
+            if before is not None:
+                # Original retained historical cut still selects identities. It
+                # is never used as today's material authority. Recheck this cut
+                # and the current authority in a fresh snapshot before reuse.
+                self._view(source_cut)
+                with store.connection_scope() as db:
+                    db.execute('BEGIN')
+                    after = self._material_projection_scope_key(db)
+                if after == before:
+                    # registry_browser performs its existing final _check().
+                    return staged
+            # A new head/epoch or unproven shared authority discards every
+            # staged projection. Re-run the original exact path on this call.
+        result = deepcopy(result)
+        for value in targets(result):
+            fields, current = project_material_fields(self._core, value['entry_ref'],
+                value.get('fields', {}), source_cut=source_cut)
+            apply_projection(value, fields, current)
         return result
 
     def _versions(self, params):

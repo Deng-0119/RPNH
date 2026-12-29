@@ -165,6 +165,7 @@ class LocalProjectApplication:
                 origin_core=original._core, principal_ref=original.principal_ref,
                 human_validator=self.validator(original))
         self.stopped = False
+        self._terminal_close_accepted = False
 
     def validator(self, personal):
         def validate(session, document, command, restore_from):
@@ -255,11 +256,136 @@ class LocalProjectApplication:
             user_contribution_view=UserContributionView(self.host, endpoint.session, reader, source_id=source))
         return {"grant": observer.to_dict(), "scope": "all collaboration facts in this task; explicitly selected PN record types and exact body/export refs"}
 
+    def _close_terminal_host(self, request):
+        """End this fixed local HOST after the main original run is terminal.
+
+        This is an explicit original-Owner action, not cancellation of a run,
+        a new permission, or a global atomic shutdown of native control.
+        """
+        from ..registry.run_authority import RunReadCut, read_run_execution
+        from ..registry.resource_service import _ResourceServiceKernel
+        from ..registry.errors import ResourceIntegrityFault
+
+        command = request["command_id"]
+        if type(command) is not str or not command or len(command) > 160:
+            raise ValueError("close-host command_id must be a nonempty bounded string")
+        evidence = request["terminal_evidence_ref"]
+        # The underlying reader intentionally treats None as no expectation.
+        # This explicit close always requires one exact current terminal ref.
+        if (type(evidence) is not dict
+                or set(evidence) != {"entity_type", "logical_id", "version_id"}
+                or any(type(value) is not str or not value for value in evidence.values())
+                or evidence["entity_type"] != "run_terminal_evidence/v1"):
+            raise ValueError("close-host requires one exact current terminal_evidence_ref")
+        evidence_ref = _version_from_payload(evidence)
+        if ref_payload(evidence_ref) != evidence:
+            raise ValueError("close-host terminal evidence is not an exact reference")
+        if (self.run_requested is not None
+                or self.run_state is not None and self.run_state["status"] == "RUNNING"):
+            raise ValueError("close-host requires the original drained application boundary")
+
+        def read_owned(owner, expected_terminal=None):
+            core = owner._core
+            if core.read_only or core.writer_epoch != core.event_store.writer_epoch:
+                raise ResourceIntegrityFault("close-host original Owner writer epoch is stale")
+            cut = RunReadCut.capture(core)
+            snapshot = owner.snapshot()
+            if snapshot["active_firings"] or snapshot["pending_edits"]:
+                raise ValueError("close-host requires original drained owners without pending graph edits")
+            if (snapshot["task_ref"] != ref_payload(owner.identity.task_ref)
+                    or snapshot["run_ref"] != ref_payload(owner.identity.run_ref)):
+                raise ResourceIntegrityFault("close-host original Owner snapshot identity differs")
+            read = read_run_execution(core, _ResourceServiceKernel(core), cut=cut,
+                expected_terminal_evidence_ref=expected_terminal,
+                expected_run_ref=owner.identity.run_ref,
+                expected_task_ref=owner.identity.task_ref,
+                expected_net_ref=_version_from_payload(snapshot["net_ref"]))
+            if (read.cut.writer_epoch != core.writer_epoch
+                    or snapshot["checkpoint_ref"] != ref_payload(read.checkpoint_ref)):
+                raise ResourceIntegrityFault("close-host original Owner cut or checkpoint differs")
+            return read
+
+        # Preselect the actual original owned instances, not arbitrary sources
+        # described by the caller. Every source retains its own current cut.
+        # The original live Owner may still have an unresolved protected withdrawal.
+        # This is not represented by pending graph edits in the run snapshot.
+        self.owner.control.edits._protected_pending_guard()
+        main = read_owned(self.owner, evidence_ref)
+        if main.status != "terminal" or main.terminal is None:
+            raise ValueError("close-host requires the current original terminal run")
+        selected = [(name, owner, read_owned(owner))
+                    for name, owner in self.owners.items() if name != "owner"]
+        stopped = []
+        for name, owner, read in selected:
+            read.cut.assert_unchanged(owner._core)
+            if read.status == "terminal":
+                status = "TERMINAL_UNCHANGED"
+            elif read.status == "stopped_by_owner":
+                status = "ALREADY_STOPPED"
+            else:
+                # A real original, explicit stop on this fixed owned source.
+                # If a later original call fails, earlier committed facts
+                # remain, the first exception propagates, and close is not
+                # accepted. This is not a cross-Registry transaction.
+                owner.record_owner_stop(idempotency_key="project-host-close:" + command + ":" + name)
+                status = "OWNER_STOP_RECORDED"
+            # No other-source body, authority ref, or new read grant.
+            stopped.append({"route": name, "status": status})
+        main.cut.assert_unchanged(self.owner._core)
+        result = {"status": "HOST_CLOSE_ACCEPTED", "command_id": command,
+                  "task_ref": ref_payload(main.task_ref), "run_ref": ref_payload(main.run_ref),
+                  "execution_generation": main.execution_generation,
+                  "checkpoint_ref": ref_payload(main.checkpoint_ref),
+                  "terminal_evidence_ref": ref_payload(main.terminal.evidence_ref),
+                  "owned_routes": stopped}
+        # Same original dispatcher boundary. Reject later app-route commands
+        # in an already selected readiness batch; do not change the existing
+        # native dispatcher lane, already executed commands, or old stop-host.
+        self._terminal_close_accepted = True
+        self.stopped = True
+        return result
+
     def process(self, route, request):
         from threading import get_ident
         if get_ident() != self.owner_thread:
             raise RuntimeError("project commands must execute in the sole owner dispatcher")
+        if self._terminal_close_accepted:
+            raise ValueError("terminal host closure is already accepted; application is closing")
         endpoint = self.endpoints[route]
+        if request.get("op") == "artifact-read-group":
+            if route != "owner":
+                raise PermissionError("only the original owner route reads a settled artifact group")
+            if type(request) is not dict or set(request) != {"op", "checkpoint", "selection"}:
+                raise ValueError("unexpected or missing command fields; identity is HOST-bound")
+            json.dumps(request, allow_nan=False)
+            if len(canonical_json(request)) > MAX_REQUEST_BYTES:
+                raise ValueError("request exceeds 300000 bytes")
+            from .project_artifacts import _read_artifact_group
+            return _read_artifact_group(endpoint, request)
+        if request.get("op") in {"pending-adopt-receipt", "retract-pending-adopt"}:
+            if route != "owner":
+                raise PermissionError("protected pending selection requires the original owner route")
+            if type(request) is not dict:
+                raise ValueError("exact protected pending request required")
+            json.dumps(request, allow_nan=False)
+            if len(canonical_json(request)) > MAX_REQUEST_BYTES:
+                raise ValueError("request exceeds 300000 bytes")
+            project = endpoint._authorize(owner=True)
+            edits = self.owner.control.edits
+            if request["op"] == "pending-adopt-receipt":
+                if set(request) != {"op", "edit_command_id", "continue_next"}:
+                    raise ValueError("exact protected pending selection required")
+                return edits.protected_pending_selection(endpoint.session, endpoint.project_ref,
+                    request["edit_command_id"], continue_next=request["continue_next"])
+            if set(request) != {"op", "command_id", "selection"}:
+                raise ValueError("exact protected pending withdrawal required")
+            params = request["selection"]
+            if type(params) is not dict or params.get("project_ref") != project["self_ref"]:
+                raise ValueError("withdrawal requires the exact current project")
+            command_id = endpoint._command(request)
+            action = self.host.protected_pending_withdrawal_action(endpoint.session,
+                command_id=command_id, params=params)
+            return edits.protected_withdraw(params, command_id, action=action)
         if request.get("op") == "viewer-open":
             if route != "owner" or set(request) != {"op"}:
                 raise PermissionError("the installed Viewer is currently owner-only")
@@ -296,6 +422,7 @@ class LocalProjectApplication:
             command = request["command_id"]
             if type(command) is not str or not command or len(command) > 160:
                 raise ValueError("run command_id must be a nonempty bounded string")
+            self.owner.control.edits._protected_pending_guard()
             if self.selection is None or self.execution_loop is None:
                 raise ValueError("run needs a configured approved profile and the original live owner dispatcher")
             if self.run_state is not None and self.run_state["command_id"] == command:
@@ -324,15 +451,23 @@ class LocalProjectApplication:
             result = endpoint.dispatch(request)
             # Convenience transport status is not authoritative runtime state.
             result["host_run_request"] = None if self.run_state is None else dict(self.run_state)
+            if route == "owner" and self.owner.control.edits._protected_withdrawal_uncertain is not None:
+                result["protected_pending_withdrawal"] = "HOLD_UNKNOWN_WITHDRAWAL"
             return result
         if request.get("op") == "grant-read":
             if route != "owner":
                 raise PermissionError("only the original owner route issues read access")
             return self.grant_read(request)
+        if request.get("op") == "close-host":
+            if route != "owner" or set(request) != {"op", "command_id", "terminal_evidence_ref"}:
+                raise PermissionError("close-host requires the explicit owner route and exact terminal reference")
+            endpoint._authorize(owner=True)
+            return self._close_terminal_host(request)
         if request.get("op") == "stop-host":
             if route != "owner" or set(request) != {"op", "command_id"}:
                 raise PermissionError("stop requires the explicit owner route and command_id")
             endpoint._authorize(owner=True)
+            self.owner.control.edits._protected_pending_guard()
             if self.run_state is not None and self.run_state["status"] == "RUNNING":
                 raise ValueError("task is running; stop requires its original drained owner boundary")
             for name, owner in self.owners.items():

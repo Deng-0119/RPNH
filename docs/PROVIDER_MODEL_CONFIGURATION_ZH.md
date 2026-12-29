@@ -208,6 +208,54 @@ success、workflow operation 或实验结果。现有 external-provider catalog 
 variant。local-process adapter 支持的其他运行时占位符仍然可用。每个 local-process 请求都把目标 Registry run root 作为当前工作目录，因此
 bridge 临时数据留在用户自有 run 内，不要求已安装的源码树或 `/tmp` 可写。
 
+
+### 编写本地进程响应生产者
+
+本地进程协议的 stdout 必须是一个完整、规范字节编码的
+`llm_response_envelope/v1`，不是任意 JSON 对象、JSON Lines 流、交互聊天输出，
+也不是服务商原始响应。从 stdin 读入请求，由包装器构造响应对象；最后使用框架
+已有编码器发射：
+
+```python
+import sys
+from cpn.rpnh.response_protocol import canonicalize_llm_response_payload
+
+response = {
+    "protocol": "llm_response_envelope/v1",
+    "text": "匿名离线结果",
+    "tool_calls": [],
+}
+sys.stdout.buffer.write(canonicalize_llm_response_payload(response))
+```
+
+编码器按当前协议验证对象并生成确定的规范字节：对象键排序、ASCII 转义、无额外
+分隔空白、有限 JSON 值、无末尾换行；解码后的 Unicode 正文保持不变。工具调用的
+`arguments` 是字符串载体；不要为了外层编码重新改写其中内容、改变动作 ID 或调用
+顺序。实际参数校验、选定工具目录、权限与 Registry 结算仍由原运行时负责。诊断日志
+使用 stderr，不得写入协议 stdout。获权的服务商包装器可以按其原协议生成此响应；
+RPNH 不会自动翻译任意 stdout、删行或重投被拒响应。
+
+编写新包装器或改变发射代码时，在登记前用同一已装 RPNH 环境检验一份已合法取得的
+实际离线样本。源码 checkout 内工具位于
+`examples/_support/local_response_check.py`。已安装的用户可直接导出含工具的可编辑示例：
+
+```bash
+rpnh examples export --example hybrid_summary --output ./producer-example
+python ./producer-example/examples/_support/local_response_check.py < sample-response.json
+```
+
+工具只检查已经取得的样本，从不运行包装器、调用模型、更改配置或创建 run。规范字节
+返回 0；符合 envelope 语义但字节不规范返回 1；无效 envelope 返回 2。诊断不输出
+原正文，诊断 JSON 本身也不是模型响应。一个样本通过不证明未来全部输出、实际
+授权、模型可达或业务终态。非 Python 生产者同样可使用此样本检查；以既有框架编码器
+作参考，不要求每位作者重新实现一套 JSON 编码规范。
+
+正常任务报告 `response_protocol_invalid` / `ResponseEnvelopeError` 时，保留原
+attempt、合法留存的响应、提交状态和原运行证据。适配器观测到响应不等于 Registry
+工具执行或正式终态。单独对已合法取得的样本诊断，在生产者发射端修正；如确需继续
+原任务，按已有 checkpoint/re-entry 与外部效果对账入口执行。不覆盖历史响应，
+不因修了格式就重投已经观测或效果未知的旧 attempt。
+
 ## 自定义位置
 
 可用 `RPNH_PROVIDER_CATALOG`、`RPNH_PROFILE_DIR` 和 `RPNH_CONFIG` 分别移动 catalog、

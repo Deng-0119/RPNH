@@ -57,7 +57,7 @@ def _load_net_projection(run_dir: Path) -> dict[str, Any]:
     from cpn.rpnh.inspection import project_registry_net
     try:
         return project_registry_net(
-            run_dir.resolve(), catalog=agent_task_catalog())
+            run_dir.resolve(), catalog=agent_task_catalog(registered_public=True))
     except (TypeError, ValueError, OSError, RuntimeError) as exc:
         raise CLIUserError(str(exc)) from exc
 
@@ -186,9 +186,9 @@ def _cmd_net_view(args: argparse.Namespace) -> int:
     from cpn.frontend.dashboard import RegistryDashboard
     from cpn.rpnh.agent_tasks import agent_task_catalog
     provider = RegistryDashboard(
-        Path(args.run), catalog=agent_task_catalog(),
+        Path(args.run), catalog=agent_task_catalog(registered_public=True),
         max_checkpoints=args.max_checkpoints,
-        max_firings=args.max_firings)
+        max_firings=args.max_firings, ordinary_live_pair=True)
     from cpn.frontend.server import serve_projection
     serve_projection(
         provider, host=args.host, port=args.port,

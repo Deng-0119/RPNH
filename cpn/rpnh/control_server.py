@@ -228,6 +228,11 @@ class OwnerEventLoop:
             self.socket_path.unlink()
 
 
+# Capture the existing dispatcher identities when the stock module loads.
+_STOCK_PREPARATION_OWNER_METHODS = {
+    name: vars(OwnerEventLoop)[name] for name in ("submit_host", "_dispatch_host", "dispatch_ready")
+}
+
 class RegistryGateway:
     """Explicit HOST-bound publication/read methods, never settlement authority.
 
@@ -246,6 +251,80 @@ class RegistryGateway:
             raise ValueError("gateway bindings require explicit non-owner HOST methods")
         self._loop = loop
         self._methods = dict(methods)
+        # Factory-only routing table, not any prepared data or new HOST API.
+        self._stock_material_preparation_callbacks = None
+        self._stock_managed_binding_callbacks = None
+
+    def _bind_stock_material_preparation_callbacks(self, service):
+        """Select two original actual factory callbacks without changing _methods."""
+        from cpn.components.agent_loop.optional_execution import (
+            OptionalAgentLoopRegistryService, _STOCK_PREPARATION_CALLBACKS)
+        from cpn.components.agent_loop.context import _STOCK_PREPARATION_CONTEXT_METHODS
+        if (type(self) is not RegistryGateway or type(self._loop) is not OwnerEventLoop
+                or type(service) is not OptionalAgentLoopRegistryService
+                or service.owner is not self._loop.owner):
+            return
+        chosen = {}
+        for name, replacement in _STOCK_PREPARATION_CALLBACKS.items():
+            original = self._methods.get(name)
+            if (getattr(original, "__self__", None) is not service
+                    or getattr(original, "__func__", None) is not _STOCK_PREPARATION_CONTEXT_METHODS[name]):
+                return
+            chosen[name] = (original, replacement.__get__(service, type(service)))
+        self._stock_material_preparation_callbacks = chosen
+
+    def _bind_stock_managed_binding_callbacks(self, service):
+        """Select only the three original ordinary configured Owner callbacks."""
+        from inspect import getattr_static
+        from types import MappingProxyType
+        from cpn.components.agent_loop.optional_execution import (
+            OptionalAgentLoopRegistryService, _STOCK_MANAGED_CALLBACKS)
+        from cpn.plugins.managed_scheduler import (
+            ManagedSchedulerPolicy, ManagedRunCapacity, ManagedToolScheduler)
+        # The existing real ExecutionServices factory binding is the first
+        # provenance leg. The ordinary agent-task assembler calls this second
+        # only AFTER the actual managed services/policy/capacity are assigned.
+        if (type(self) is not RegistryGateway or type(self._loop) is not OwnerEventLoop
+                or type(service) is not OptionalAgentLoopRegistryService
+                or service.owner is not self._loop.owner
+                or self._stock_material_preparation_callbacks is None):
+            return
+        factory = self._stock_material_preparation_callbacks.get("prepare_agent_turn_context_v1")
+        if (factory is None or self._methods.get("prepare_agent_turn_context_v1") is not factory[0]
+                or getattr(factory[0], "__self__", None) is not service):
+            return
+        services = getattr(service, "managed_plugin_services", None)
+        policy = getattr(service, "managed_scheduler_policy", None)
+        capacity = getattr(service, "managed_run_capacity", None)
+        if (type(services) is not MappingProxyType
+                or type(policy) is not ManagedSchedulerPolicy
+                or type(capacity) is not ManagedRunCapacity):
+            return
+        # Retain only existing configuration object associations, not any
+        # managed binding resource, receipt, context or authorization.
+        identity_method = getattr_static(ManagedSchedulerPolicy, "identity", None)
+        scheduler_init = getattr_static(ManagedToolScheduler, "__init__", None)
+        if identity_method is None or scheduler_init is None:
+            return
+        configuration = (services, policy, capacity, identity_method,
+                         ManagedToolScheduler, scheduler_init)
+
+        def bind(replacement, original):
+            private = replacement.__get__(service, type(service))
+            def invoke(*args, **kwargs):
+                # Not a public keyword/config knob. On compatibility fallback
+                # invoke the exact previously bound original callback.
+                return private(configuration, original, *args, **kwargs)
+            return invoke
+
+        chosen = {}
+        for name, (original_method, replacement) in _STOCK_MANAGED_CALLBACKS.items():
+            original = self._methods.get(name)
+            if (getattr(original, "__self__", None) is not service
+                    or getattr(original, "__func__", None) is not original_method):
+                return
+            chosen[name] = (original, bind(replacement, original))
+        self._stock_managed_binding_callbacks = chosen
 
     def submit(self, name, *args, **kwargs):
         """Enqueue one explicitly bound HOST operation without blocking.
@@ -256,6 +335,21 @@ class RegistryGateway:
         if name not in self._methods:
             raise AttributeError(name)
         method = self._methods[name]
+        # Preserve the exact original public bound method for D2 and external
+        # users. Only the genuine same Owner dispatcher from the stock factory
+        # gets the private per-callback preparation alternative.
+        table = self._stock_material_preparation_callbacks
+        selected = None if table is None else table.get(name)
+        if selected is None and type(self) is RegistryGateway:
+            managed = vars(self).get("_stock_managed_binding_callbacks")
+            selected = None if managed is None else managed.get(name)
+        if (selected is not None and method is selected[0]
+                and type(self) is RegistryGateway and type(self._loop) is OwnerEventLoop
+                and all(key not in vars(self._loop)
+                        and vars(OwnerEventLoop).get(key) is original
+                        for key, original in _STOCK_PREPARATION_OWNER_METHODS.items())
+                and getattr(method, "__self__", None).owner is self._loop.owner):
+            method = selected[1]
         context = copy_context()
         return self._loop.submit_host(lambda: context.run(method, *args, **kwargs))
 
