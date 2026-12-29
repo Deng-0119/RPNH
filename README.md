@@ -6,6 +6,14 @@ RPNH 是基于类型化 Petri 网的 Agent Harness。Registry 将任务输入、
 
 ## Install · 安装
 
+**[0.4.0 preview](https://github.com/Deng-0119/RPNH/releases/tag/v0.4.0)** · [npm package](https://www.npmjs.com/package/rpnh-bootstrap/v/0.4.0). Run this command to select 0.4.0 explicitly. The default npm `latest` channel remains at `0.1.0`.
+
+**安装 0.4.0 预览版**，请在终端执行下方固定版本命令。npm 默认通道 `latest` 仍为 `0.1.0`。
+
+```sh
+npm exec --package=rpnh-bootstrap@0.4.0 -- rpnh
+```
+
 The target Basic installation scope is Linux x86_64 (including compatible WSL2), glibc 2.17+, persistent CPython 3.12 with venv, with Node.js 20+ and uv for the npm entry. This is the distribution's Basic target, not a blanket claim about all platforms or optional frontends. The standard Python distribution and corresponding npm tarball use the same version. For availability and exact validated installation scope, consult the public release record; do not infer an active installation from package presence. When using offline material, install the matching wheel and compatible dependencies in an isolated root. The historical public 0.3.0 installation remains separately available.
 
 目标 Basic 安装环境为 Linux x86_64（含兼容 WSL2）、glibc 2.17+、支持 venv 的常驻 CPython 3.12；npm 入口还需 Node.js 20+、uv。标准 Python 分发与对应 npm tarball 使用同一版本。实际发行及验收范围以公开发行记录为准；已装包不等于当前托管根已激活。离线安装请使用匹配 wheel 和兼容依赖，选择独立根。历史公开0.3.0保持不变。

@@ -1,8 +1,20 @@
-> **当前常规 Harness 源码：0.4.0。** 最新双语[产品说明与安装边界](README.md) · [0.4.0 真实 PYMIG-314 示例](examples/pymig_314/README_ZH.md) · [变更记录](CHANGELOG_ZH.md)。源码同步不等于 npm 或 GitHub 安装包已发行，实际可取版本以各自公开发行记录为准。下文保留0.2.0历史入门说明，请勿将其当成当前安装版本。
+# RPNH Harness 0.4.0 预览版
 
-> [RPNH v0.2.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.2.0) 通过 GitHub wheel 提供；固定 npm 安装入口仍为 v0.1.0。
+[GitHub 预发布版](https://github.com/Deng-0119/RPNH/releases/tag/v0.4.0) · [npm 0.4.0](https://www.npmjs.com/package/rpnh-bootstrap/v/0.4.0) · [安装环境与产品说明](README.md) · [真实 PYMIG-314 示例](examples/pymig_314/README_ZH.md) · [变更记录](CHANGELOG_ZH.md)
 
-# RPNH Harness
+npm 的 `preview` 通道已指向 `0.4.0`，默认通道 `latest` 仍为 `0.1.0`。在 Linux x86_64 或兼容的 WSL2 上准备 glibc 2.17+、Node.js 20+、npm、uv 和带 venv 的常驻 CPython 3.12，再执行固定版本命令。
+
+```sh
+npm exec --package=rpnh-bootstrap@0.4.0 -- rpnh
+```
+
+按终端提示确认安装。下载启动包后，请核对实际激活的受管版本。已有安装不会自动切换到 0.4.0。
+
+## 历史安装说明
+
+以下保留 v0.2.0 的 GitHub 安装方法和 v0.1.0 的 npm 入口。
+
+> [RPNH v0.2.0](https://github.com/Deng-0119/RPNH/releases/tag/v0.2.0) 通过 GitHub wheel 提供。当时的 npm 安装入口为 v0.1.0。
 
 [English](README.md) | 中文
 
